@@ -7,16 +7,31 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D3541EE75243128F64E85F75 /* Launch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00F29B64A91BDBFCEC4CCFE2 /* Launch.swift */; };
+		5A0C01777D538A0DB07BEE05 /* ReadMeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7CE038A2A10D296B96D218C /* ReadMeView.swift */; };
+		6E84BFF9042CC4D512074E59 /* Subscriptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6C76AF3A2241D52BE820749 /* Subscriptions.swift */; };
+		4ECF505F815750E78E124AE3 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAE88067EA9CC90923C2E04D /* SettingsView.swift */; };
+		55CA40AE9C1BEBD4DF6CC088 /* ModelsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73F0A1C49FB453943CF0CBFD /* ModelsView.swift */; };
+		7554B3C9B87B553AC0EEC252 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFB7A2C6DD02DE9E1B8FC9F7 /* ChatView.swift */; };
+		19479171FD043AE03ED8118B /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A646622BEF877C82F4CA3B3 /* HomeView.swift */; };
+		C448970BC804C86464F13351 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F63F57115E2085ED3A438CC /* AppModel.swift */; };
+		18EBF651FBB926B619A2C9EF /* ChatLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71C3EC4E0FA5FB98011424D6 /* ChatLogic.swift */; };
+		056FCED219FC7972372E079E /* Engines.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7886A04AD1E15C0B719E1423 /* Engines.swift */; };
+		794B72308FB12680F51D16DC /* Stores.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACD20742A31E82AD87C1457 /* Stores.swift */; };
+		845C46C37C7EFE87A04AA3D3 /* NativeKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46C903929AFC1F012D24CB8E /* NativeKit.swift */; };
 		E1D481BC15E14381BA3003EA /* LocalModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089F7C /* LocalModels.swift */; };
 		E1D481BC15E14381BA3003D3 /* DownloadMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089FD3 /* DownloadMath.swift */; };
 		E1D481BC15E14381BA3003D4 /* RemoteCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089FD5 /* RemoteCatalog.swift */; };
+		E1D481BC15E14381BA3003E1 /* NativePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089FE1 /* NativePreview.swift */; };
 		E1D481BC15E14381BA3003C2 /* ProviderChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089FC2 /* ProviderChat.swift */; };
 		E1D481BC15E14381BA3003A11 /* AppleModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089A11 /* AppleModel.swift */; };
 		E1D481BC15E14381BA3003B1 /* SecureStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089FF1 /* SecureStore.swift */; };
+		E1D481BC15E14381BA3003D9 /* AppRating.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ABDDFEC3FD340BAA3089FF9 /* AppRating.swift */; };
 		2FAD9763203C412B000D30F8 /* config.xml in Resources */ = {isa = PBXBuildFile; fileRef = 2FAD9762203C412B000D30F8 /* config.xml */; };
 		4D22ABE92AF431CB00220026 /* CapApp-SPM in Frameworks */ = {isa = PBXBuildFile; productRef = 4D22ABE82AF431CB00220026 /* CapApp-SPM */; };
 		50379B232058CBB4000EE86E /* capacitor.config.json in Resources */ = {isa = PBXBuildFile; fileRef = 50379B222058CBB4000EE86E /* capacitor.config.json */; };
 		504EC3081FED79650016851F /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC3071FED79650016851F /* AppDelegate.swift */; };
+		5C5CE0012026091800000001 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C5CE0002026091800000001 /* SceneDelegate.swift */; };
 		RX0000000000000000000004 /* NoZoomViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = RX0000000000000000000003 /* NoZoomViewController.swift */; };
 		504EC30D1FED79650016851F /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30B1FED79650016851F /* Main.storyboard */; };
 		504EC30F1FED79650016851F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30E1FED79650016851F /* Assets.xcassets */; };
@@ -26,16 +41,31 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		00F29B64A91BDBFCEC4CCFE2 /* Launch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Launch.swift; path = App/Native/Launch.swift; sourceTree = "<group>"; };
+		A7CE038A2A10D296B96D218C /* ReadMeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ReadMeView.swift; path = App/Native/ReadMeView.swift; sourceTree = "<group>"; };
+		E6C76AF3A2241D52BE820749 /* Subscriptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Subscriptions.swift; path = App/Native/Subscriptions.swift; sourceTree = "<group>"; };
+		CAE88067EA9CC90923C2E04D /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SettingsView.swift; path = App/Native/SettingsView.swift; sourceTree = "<group>"; };
+		73F0A1C49FB453943CF0CBFD /* ModelsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ModelsView.swift; path = App/Native/ModelsView.swift; sourceTree = "<group>"; };
+		CFB7A2C6DD02DE9E1B8FC9F7 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ChatView.swift; path = App/Native/ChatView.swift; sourceTree = "<group>"; };
+		8A646622BEF877C82F4CA3B3 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HomeView.swift; path = App/Native/HomeView.swift; sourceTree = "<group>"; };
+		8F63F57115E2085ED3A438CC /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppModel.swift; path = App/Native/AppModel.swift; sourceTree = "<group>"; };
+		71C3EC4E0FA5FB98011424D6 /* ChatLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ChatLogic.swift; path = App/Native/ChatLogic.swift; sourceTree = "<group>"; };
+		7886A04AD1E15C0B719E1423 /* Engines.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Engines.swift; path = App/Native/Engines.swift; sourceTree = "<group>"; };
+		7ACD20742A31E82AD87C1457 /* Stores.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Stores.swift; path = App/Native/Stores.swift; sourceTree = "<group>"; };
+		46C903929AFC1F012D24CB8E /* NativeKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NativeKit.swift; path = App/Native/NativeKit.swift; sourceTree = "<group>"; };
 		0ABDDFEC3FD340BAA3089F7C /* LocalModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LocalModels.swift; path = App/plugins/LocalModels.swift; sourceTree = "<group>"; };
 		0ABDDFEC3FD340BAA3089FD3 /* DownloadMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DownloadMath.swift; path = App/plugins/DownloadMath.swift; sourceTree = "<group>"; };
 		0ABDDFEC3FD340BAA3089FD5 /* RemoteCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RemoteCatalog.swift; path = App/plugins/RemoteCatalog.swift; sourceTree = "<group>"; };
+		0ABDDFEC3FD340BAA3089FE1 /* NativePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NativePreview.swift; path = App/plugins/NativePreview.swift; sourceTree = "<group>"; };
 		0ABDDFEC3FD340BAA3089FC2 /* ProviderChat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ProviderChat.swift; path = App/plugins/ProviderChat.swift; sourceTree = "<group>"; };
 		0ABDDFEC3FD340BAA3089A11 /* AppleModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppleModel.swift; path = App/plugins/AppleModel.swift; sourceTree = "<group>"; };
 		0ABDDFEC3FD340BAA3089FF1 /* SecureStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SecureStore.swift; path = App/plugins/SecureStore.swift; sourceTree = "<group>"; };
+		0ABDDFEC3FD340BAA3089FF9 /* AppRating.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppRating.swift; path = App/plugins/AppRating.swift; sourceTree = "<group>"; };
 		2FAD9762203C412B000D30F8 /* config.xml */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = config.xml; sourceTree = "<group>"; };
 		50379B222058CBB4000EE86E /* capacitor.config.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = capacitor.config.json; sourceTree = "<group>"; };
 		504EC3041FED79650016851F /* App.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		504EC3071FED79650016851F /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		5C5CE0002026091800000001 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		RX0000000000000000000003 /* NoZoomViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoZoomViewController.swift; sourceTree = "<group>"; };
 		504EC30C1FED79650016851F /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		504EC30E1FED79650016851F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -80,6 +110,7 @@
 			children = (
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
 				504EC3071FED79650016851F /* AppDelegate.swift */,
+				5C5CE0002026091800000001 /* SceneDelegate.swift */,
 				RX0000000000000000000003 /* NoZoomViewController.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
@@ -175,12 +206,27 @@
 			buildActionMask = 2147483647;
 			files = (
 				E1D481BC15E14381BA3003EA /* LocalModels.swift in Sources */,
+				D3541EE75243128F64E85F75 /* Launch.swift in Sources */,
+				5A0C01777D538A0DB07BEE05 /* ReadMeView.swift in Sources */,
+				6E84BFF9042CC4D512074E59 /* Subscriptions.swift in Sources */,
+				4ECF505F815750E78E124AE3 /* SettingsView.swift in Sources */,
+				55CA40AE9C1BEBD4DF6CC088 /* ModelsView.swift in Sources */,
+				7554B3C9B87B553AC0EEC252 /* ChatView.swift in Sources */,
+				19479171FD043AE03ED8118B /* HomeView.swift in Sources */,
+				C448970BC804C86464F13351 /* AppModel.swift in Sources */,
+				18EBF651FBB926B619A2C9EF /* ChatLogic.swift in Sources */,
+				056FCED219FC7972372E079E /* Engines.swift in Sources */,
+				794B72308FB12680F51D16DC /* Stores.swift in Sources */,
+				845C46C37C7EFE87A04AA3D3 /* NativeKit.swift in Sources */,
 				E1D481BC15E14381BA3003D3 /* DownloadMath.swift in Sources */,
 				E1D481BC15E14381BA3003D4 /* RemoteCatalog.swift in Sources */,
+				E1D481BC15E14381BA3003E1 /* NativePreview.swift in Sources */,
 				E1D481BC15E14381BA3003C2 /* ProviderChat.swift in Sources */,
 				E1D481BC15E14381BA3003A11 /* AppleModel.swift in Sources */,
 				E1D481BC15E14381BA3003B1 /* SecureStore.swift in Sources */,
+				E1D481BC15E14381BA3003D9 /* AppRating.swift in Sources */,
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
+				5C5CE0012026091800000001 /* SceneDelegate.swift in Sources */,
 				RX0000000000000000000004 /* NoZoomViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -323,14 +369,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 5VY66S6G3M;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 42;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.2;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = com.templetongroup.radiant;
@@ -351,14 +397,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 5VY66S6G3M;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 42;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.2;
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = com.templetongroup.radiant;
 				OTHER_LDFLAGS = (

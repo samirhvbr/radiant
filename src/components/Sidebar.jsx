@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { ageShort } from '../timeago.js'
 import { Icon } from './Icons.jsx'
+import GlideSelect from './GlideSelect.jsx'
 import HoldButton from './HoldButton.jsx'
+import CliSessions from './CliSessions.jsx'
 import { glyphColor } from '../theme.js'
 import { AgentGlyph } from './AgentIcons.jsx'
 import { isImported } from './Chat.jsx'
-import { api, saveToFile, getServer, deviceNoun } from '../api.js'
+import { api, changesApi, saveToFile, getServer, deviceNoun } from '../api.js'
 
 function UsageChip () {
   const [items, setItems] = useState(null)
@@ -35,6 +38,7 @@ function UsageChip () {
     return `in ${Math.round(h / 24)}d`
   }
   const subTitle = s => {
+    if (s.expired) return `${s.label}: sign-in expired — sign in again in Settings → Providers`
     if (!s.windows?.length) {
       // Some vendors publish usage and some do not — say which, so an absent
       // gauge does not read as a bug.
@@ -75,9 +79,11 @@ function UsageChip () {
         const scope = withPct.length > 1 && primary?.name ? primary.name : ''
         return (
           <span key={s.provider} className='usage-line sub' title={subTitle(s)}>
-            <span className={'usage-dot' + (left != null && left <= 10 ? ' warn' : ' ok')} /> {s.label}
+            <span className={'usage-dot' + (s.expired || (left != null && left <= 10) ? ' warn' : ' ok')} /> {s.label}
             <span className='usage-sub'>
-              {left != null
+              {s.expired
+                ? 'sign-in expired'
+                : left != null
                 ? <><span className='num-pop' key={left}>{left}% left</span>{scope ? <span className='usage-reset'> {scope}</span> : ''}</>
                 : (stale ? 'not reachable' : 'signed in')}{reset ? <span className='usage-reset'> · ↻ {reset}</span> : ''}
             </span>
@@ -132,7 +138,8 @@ function InlineEdit ({ placeholder, edit }) {
 }
 
 function SessionRow ({ s, showAgent = true, ctx }) {
-  const { agentOf, activeId, working, onOpen, projects, onMoveSession, onPin, onArchive, onDelete, edit } = ctx
+  const { agentOf, activeId, working, onOpen, projects, onMoveSession, onPin, onArchive, onDelete, edit, gitSum } = ctx
+    const g = gitSum?.[s.id]
     const ag = agentOf(s.agentId)
     return (
       <div
@@ -146,7 +153,14 @@ function SessionRow ({ s, showAgent = true, ctx }) {
             ? <InlineEdit placeholder='Chat name…' edit={edit} />
             : <span className='session-title-text'>{s.title}</span>}
         </div>
-        <span className='session-meta'>{s.model || 'no model'} · {s.messageCount} msg</span>
+        <span className='session-meta'>{s.model || 'no model'}{s.updatedAt ? ` · ${ageShort(s.updatedAt)}` : ''} · {s.messageCount} msg</span>
+        {g && g.branch && (
+          <span className='session-git' title={`${g.files} changed file${g.files === 1 ? '' : 's'} on ${g.branch}`}>
+            <Icon.branch size={10} /> {g.branch}
+            {g.additions > 0 && <span className='chg-add'>+{g.additions}</span>}
+            {g.deletions > 0 && <span className='chg-del'>−{g.deletions}</span>}
+          </span>
+        )}
         <div className='session-actions'>
           {/* ⚠️ A FOLDER ICON OVER A REAL <select>, not a menu of my own.
               Moving a chat is a one-of-N choice, so it stays a select — that is
@@ -207,7 +221,7 @@ function SessionRow ({ s, showAgent = true, ctx }) {
               behind a ✕, which every interface on earth uses for delete — so the
               one control that keeps your chat looked like the one that destroys
               it. Tony: "To me an X means delete." A box with an arrow going in
-              archives; a bin, and only inside the archive, deletes. */}
+              archives; a bin deletes, and only when held. */}
           {s.archived
             ? <>
                 <button data-tip='Restore from archive' data-tip-below title='Restore from archive' aria-label={`Restore "${s.title}" from the archive`}
@@ -227,8 +241,21 @@ function SessionRow ({ s, showAgent = true, ctx }) {
                   onConfirm={() => onDelete(s.id)}
                 ><Icon.trash size={13} /></HoldButton>
               </>
-            : <button data-tip='Archive' data-tip-below title='Archive' aria-label={`Archive "${s.title}"`}
-                onClick={e => { e.stopPropagation(); onArchive(s.id, true) }}><Icon.archive size={13} /></button>}
+            : <>
+                <button data-tip='Archive' data-tip-below title='Archive' aria-label={`Archive "${s.title}"`}
+                  onClick={e => { e.stopPropagation(); onArchive(s.id, true) }}><Icon.archive size={13} /></button>
+                {/* Delete without the detour through the archive (Tony: a delete
+                    button to the right of archive). Held, like the one in the
+                    archive, because it sits one button from Archive and cannot
+                    be undone — a click that lands a few pixels off does nothing. */}
+                <HoldButton
+                  data-tip='Hold to delete permanently'
+                  data-tip-below
+                  label={`Delete "${s.title}" permanently — hold`}
+                  holdLabel={`Keep holding to delete "${s.title}" for good`}
+                  onConfirm={() => onDelete(s.id)}
+                ><Icon.trash size={13} /></HoldButton>
+              </>}
         </div>
       </div>
     )
@@ -236,9 +263,9 @@ function SessionRow ({ s, showAgent = true, ctx }) {
 
 // ⚠️ ORDER IS THE PILL'S POSITION. The bottom row's selected tab is found by
 // index in this list, so reordering it moves the pill; it is not decoration.
-const WORK = ['tasks', 'loops', 'graph']
+const WORK = ['tasks', 'loops', 'graph', 'whiteboard']
 
-export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, sessions, activeId, working, onOpen, onNew, onNewGroup, onDelete, onArchive, onRename, onPin, agents = [], projects = [], projectsError = null, onNewProject, onRenameProject, onDeleteProject, onMoveSession, onSettings, mode, onToggleMode, updateInfo, onUpdate, onCloseNav, platform }) {
+export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, sessions, activeId, working, onOpen, onNew, onNewGroup, onDelete, onArchive, onRename, onPin, agents = [], projects = [], projectsError = null, onNewProject, onRenameProject, onDeleteProject, onSetProjectCwd, onMoveSession, onSettings, mode, onToggleMode, updateInfo, onUpdate, onCloseNav, platform }) {
   const agentOf = id => agents.find(a => a.id === id)
   const [width, setWidth] = useState(() => {
     const saved = Number(localStorage.getItem('radiant.sidebarWidth'))
@@ -355,10 +382,22 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
     else if (e.kind === 'session') onRename?.(e.id, v)
   }
   const edit = { editing, setEditing, commit: commitEdit }
-  const rowCtx = { agentOf, activeId, working, onOpen, projects, onMoveSession, onPin, onArchive, onDelete, edit }
+  // branch and +/- per chat, one call for the whole list; re-read when a turn ends and every 30 s
+  const [gitSum, setGitSum] = useState({})
+  const sumIds = live.slice(0, 60).map(s => s.id).join(',')
+  useEffect(() => {
+    if (!sumIds) return undefined
+    let alive = true
+    const load = () => { if (!document.hidden) changesApi.summary(sumIds.split(',')).then(d => alive && setGitSum(d || {})).catch(() => {}) }
+    load()
+    const t = setInterval(load, 30000)
+    return () => { alive = false; clearInterval(t) }
+  }, [sumIds, working])
+  const [cliOpen, setCliOpen] = useState(false)
+  const rowCtx = { agentOf, activeId, working, onOpen, projects, onMoveSession, onPin, onArchive, onDelete, edit, gitSum }
 
   return (
-    <nav className='sidebar' style={{ width }}>
+    <nav className={'sidebar' + (width < 244 ? ' is-narrow' : '')} style={{ width }}>
       <div className='brand'>
         <div className={'logo-mark brand-mark' + (working ? ' working' : '')} aria-hidden />
         <span className='wordmark brand-word'>Radiant</span>
@@ -395,25 +434,32 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
           className={'sidebar-switch' + (section === 'chat' ? '' : ' is-off')}
           style={{ '--tab-n': 2, '--tab-i': view === 'bots' ? 1 : 0 }}
         >
-          <button className={section === 'chat' && view === 'chats' ? 'on' : ''}
-            onClick={() => { onSection?.('chat'); setView('chats') }}>Chat</button>
-          <button className={section === 'chat' && view === 'bots' ? 'on' : ''}
-            onClick={() => { onSection?.('chat'); setView('bots') }}>Agents</button>
+          <button className={section === 'chat' && view === 'chats' ? 'on' : ''} title='Chat'
+            onClick={() => { onSection?.('chat'); setView('chats') }}><Icon.chat size={13} /><span className='tab-label'>Chat</span></button>
+          <button className={section === 'chat' && view === 'bots' ? 'on' : ''} title='Agents'
+            onClick={() => { onSection?.('chat'); setView('bots') }}><Icon.users size={13} /><span className='tab-label'>Agents</span></button>
         </div>
-        {/* What is being built: one job, a run of them, or the shape of what you
-            are building it in. Reading left to right, each is a layer up from
-            the last. */}
-        <div
-          className={'sidebar-switch' + (WORK.includes(section) ? '' : ' is-off')}
-          style={{ '--tab-n': 3, '--tab-i': Math.max(0, WORK.indexOf(section)) }}
-        >
-          <button className={section === 'tasks' ? 'on' : ''}
-            onClick={() => onSection?.('tasks')}>Task</button>
-          <button className={section === 'loops' ? 'on' : ''}
-            onClick={() => onSection?.('loops')}>Loop</button>
-          <button className={section === 'graph' ? 'on' : ''}
-            onClick={() => onSection?.('graph')}>Graph</button>
-        </div>
+        {/* Task, Loop and Graph as one compact menu, sitting to the RIGHT of the
+            Chat/Agents switch on the same row — a full-width bar of its own read
+            as an odd empty span (Tony). It reuses the right panel's glide menu,
+            so keyboard support and outside-click close come for free; the trigger
+            wears the wrench until one is chosen, then that tool's icon and name,
+            and turns accent while a tool section is open. */}
+        <GlideSelect
+          className={'sidebar-tools' + (WORK.includes(section) ? ' is-active' : '')}
+          ariaLabel='Tools'
+          placeholder='Tools'
+          menuWidth={164}
+          triggerIcon={<Icon.wrench size={14} />}
+          value={WORK.includes(section) ? section : null}
+          onChange={v => onSection?.(v)}
+          options={[
+            { value: 'tasks', label: 'Task', icon: <Icon.checklist size={14} /> },
+            { value: 'loops', label: 'Loop', icon: <Icon.repeat size={14} /> },
+            { value: 'graph', label: 'Graph', icon: <Icon.graph size={14} /> },
+            { value: 'whiteboard', label: 'Whiteboard', short: 'Board', icon: <Icon.whiteboard size={14} /> }
+          ]}
+        />
       </div>
       {section === 'chat' && view === 'chats' && (
         <input className='session-search' placeholder='Search all sessions…' value={search}
@@ -422,9 +468,20 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
       <button className='new-session' onClick={() => onNew()}>+ New session</button>
       {view === 'chats' && onNewProject && (
         editing?.kind === 'new-project'
-          ? <div className='new-group-btn as-input'><InlineEdit placeholder='Project name…' edit={edit} /></div>
+          ? <div>
+              <div className='new-group-btn as-input'><InlineEdit placeholder='Project name…' edit={edit} /></div>
+              {/* iandouglas, issue #17: "It might be important to signify, in
+                  some way, that making a project folder is simply an in-app
+                  organization, and not actually making a folder on the
+                  filesystem." It is not, and nothing said so. */}
+              <div className='proj-hint'>Groups chats in the sidebar. It does not create a folder on disk — give it one with the folder button and new chats here start there.</div>
+            </div>
           : <button className='new-group-btn' onClick={() => setEditing({ kind: 'new-project', value: '' })}><Icon.folder size={13} /> New project</button>
       )}
+      {view === 'chats' && (
+        <button className='new-group-btn' onClick={() => setCliOpen(true)}><Icon.bot size={13} /> Claude Code &amp; Codex sessions</button>
+      )}
+      {cliOpen && <CliSessions onClose={() => setCliOpen(false)} onOpen={id => { setCliOpen(false); onOpen(id) }} />}
       {view === 'bots' && agents.length >= 2 && onNewGroup && (
         /* ⚠️ AN ICON, NOT AN EMOJI. Its sibling "New project" uses Icon.folder,
            a line drawing that inherits currentColor — so on hover, where
@@ -463,7 +520,7 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
                 <div className='bot-group' key={project.id}>
                   <div className='bot-head'>
                     <button className='bot-head-toggle' onClick={() => toggleGroup(project.id)} title={isCollapsed ? 'Show chats' : 'Hide chats'}>
-                      <span className='bot-head-caret'>{rows.length ? (isCollapsed ? '▸' : '▾') : ''}</span>
+                      <span className={'bot-head-caret' + (isCollapsed ? ' is-collapsed' : '')}>{rows.length ? <Icon.chevronDown size={10} /> : null}</span>
                       <span className='bot-head-icon' style={{ color: glyphColor(project.hue, 0.7, 0.16) }}><Icon.folder size={14} /></span>
                       {editing?.kind === 'project' && editing.id === project.id
                         ? <InlineEdit placeholder='Project name…' edit={edit} />
@@ -478,6 +535,20 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
                     {onRenameProject && (
                       <button className='bot-new' title={`Rename ${project.name}`}
                         onClick={() => setEditing({ kind: 'project', id: project.id, value: project.name })}>✎</button>
+                    )}
+                    {/* ⚠️ A PROJECT COULD ALWAYS CARRY A FOLDER AND NOTHING EVER
+                        ASKED FOR ONE. The server already starts a new chat in
+                        project.cwd — the field existed, unset, so every chat in
+                        a project began in the home folder instead. iandouglas,
+                        issue #17: "allow us to add a disk path, and THEN access
+                        chat/agents". This is that missing half. */}
+                    {onSetProjectCwd && window.radiantNative?.pickFolder && (
+                      <button className={'bot-new' + (project.cwd ? ' is-set' : '')}
+                        title={project.cwd ? `New chats here start in ${project.cwd}` : `Choose the folder new chats in ${project.name} should start in`}
+                        onClick={async () => {
+                          const next = await window.radiantNative.pickFolder(project.cwd || undefined)
+                          if (next) onSetProjectCwd(project.id, next)
+                        }}><Icon.folder size={12} /></button>
                     )}
                     {onDeleteProject && (
                       <button className='bot-new' title={`Delete ${project.name}`}
@@ -503,7 +574,7 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
               <div className='bot-group'>
                 <div className='bot-head'>
                   <button className='bot-head-toggle' onClick={() => toggleGroup('__loose')} title={collapsed.__loose ? 'Show chats' : 'Hide chats'}>
-                    <span className='bot-head-caret'>{collapsed.__loose ? '▸' : '▾'}</span>
+                    <span className={'bot-head-caret' + (collapsed.__loose ? ' is-collapsed' : '')}><Icon.chevronDown size={10} /></span>
                     <span className='bot-head-name'>No project</span>
                     <span className='bot-head-count'>{loose.length}</span>
                   </button>
@@ -525,7 +596,7 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
               <div className='bot-group'>
                 <div className='bot-head'>
                   <button className='bot-head-toggle' onClick={() => setShowArchive(v => !v)} title={showArchive ? 'Hide archived' : 'Show archived'}>
-                    <span className='bot-head-caret'>{showArchive ? '▾' : '▸'}</span>
+                    <span className={'bot-head-caret' + (showArchive ? '' : ' is-collapsed')}><Icon.chevronDown size={10} /></span>
                     <span className='bot-head-name' style={{ color: 'var(--text-faint)' }}>Archived</span>
                     <span className='bot-head-count'>{archived.length}</span>
                   </button>
@@ -548,7 +619,7 @@ export default function Sidebar ({ section = 'chat', onSection, onOpenAgents, se
               <div className='bot-group'>
                 <div className='bot-head'>
                   <button className='bot-head-toggle' onClick={() => toggleGroup(a.id)} title={isCollapsed ? 'Show sessions' : 'Hide sessions'}>
-                    <span className='bot-head-caret'>{own.length ? (isCollapsed ? '▸' : '▾') : ''}</span>
+                    <span className={'bot-head-caret' + (isCollapsed ? ' is-collapsed' : '')}>{own.length ? <Icon.chevronDown size={10} /> : null}</span>
                     <span className='bot-head-icon' style={isImported(a) ? undefined : { color: glyphColor(a.hue, 0.7, 0.16) }}><AgentGlyph agent={a} size={16} /></span>
                     <span className='bot-head-name'>{a.name}</span>
                     <span className='bot-head-count'>{own.length}</span>

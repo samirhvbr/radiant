@@ -1,4 +1,5 @@
 import fs from 'fs'
+import { categoryOf, SKILL_CATEGORIES } from './skill-categories.js'
 import path from 'path'
 import { execFileSync } from 'child_process'
 import os from 'os'
@@ -29,7 +30,10 @@ export function defaultDataDir () { return path.join(os.homedir(), '.radiant') }
 // These live beside the location pointer, OUTSIDE the data directory, so they
 // can never sync no matter which folder is shared. Everything else stays in
 // config.json and follows him between Macs, which is the point of syncing.
-export const MACHINE_KEYS = ['defaultModel', 'defaultProvider', 'defaultCwd']
+// cliAgents is here for the same reason: it says whether THIS Mac lets Radiant read its
+// Claude Code / Codex history (server/cli-agents-routes.js). Opting in on one Mac must
+// not switch it on for another Mac that shares the folder and never agreed.
+export const MACHINE_KEYS = ['defaultModel', 'defaultProvider', 'defaultCwd', 'cliAgents', 'computerApps']
 const MACHINE_FILE = path.join(os.homedir(), '.radiant-machine.json')
 
 export function loadMachineSettings () {
@@ -90,6 +94,51 @@ export function usableCwd (cwd) {
   return { dir, missing: cwd || null }
 }
 
+// ── project rules: the workspace's own conventions, loaded into every turn ────
+//
+// ⚠️ EVERY OTHER CODING AGENT DOES THIS AND RADIANT DID NOT. Cline reads
+// .clinerules, Cursor .cursorrules, Claude Code CLAUDE.md — the repo's own
+// standing instructions, pulled into context so the agent follows the project's
+// conventions without being told each time. Radiant working in ~/Projects/radiant
+// did not even load Radiant's OWN AGENTS.md. This walks from the workspace up to
+// the git root (or a few levels), gathers the known rules files nearest-first,
+// and caps the total so a giant one cannot swallow the window.
+export const RULES_FILES = ['.clinerules', 'AGENTS.md', 'CLAUDE.md', '.cursorrules', '.radiantrules']
+const RULES_CAP = 12000
+
+export function loadProjectRules (cwd) {
+  const dir = usableCwd(cwd).dir
+  if (!dir || dir === os.homedir()) return null   // no project folder = nothing to load
+  const found = []
+  let d = dir
+  for (let hop = 0; hop < 6; hop++) {
+    for (const name of RULES_FILES) {
+      const fp = path.join(d, name)
+      try {
+        if (fs.existsSync(fp) && fs.statSync(fp).isFile()) {
+          const text = fs.readFileSync(fp, 'utf8')
+          if (text.trim()) found.push({ file: hop === 0 ? name : path.relative(dir, fp), text })
+        }
+      } catch { /* unreadable = skip */ }
+    }
+    let gitHere = false
+    try { gitHere = fs.existsSync(path.join(d, '.git')) } catch {}
+    const parent = path.dirname(d)
+    if (gitHere || parent === d) break   // stop at the repo root or the filesystem root
+    d = parent
+  }
+  if (!found.length) return null
+  let text = ''
+  const files = []
+  for (const f of found) {
+    if (text.length >= RULES_CAP) break
+    files.push(f.file)
+    text += `${text ? '\n\n' : ''}## ${f.file}\n${f.text.slice(0, RULES_CAP - text.length)}`
+  }
+  const total = found.reduce((n, f) => n + f.text.length, 0)
+  return { text: text.trim(), files, truncated: total > RULES_CAP }
+}
+
 function resolveDataDir () {
   // An explicit env var wins — it is how the test harness and a sandboxed run
   // get their own directory without touching a real one.
@@ -123,7 +172,7 @@ export const PROJECTS_DIR = path.join(RADIANT_DIR, 'projects')
 export const TASKS_DIR = path.join(RADIANT_DIR, 'tasks')
 export const LOOPS_DIR = path.join(RADIANT_DIR, 'loops')
 export const GRAPHS_DIR = path.join(RADIANT_DIR, 'graphs')
-const CONFIG_PATH = path.join(RADIANT_DIR, 'config.json')
+export const CONFIG_PATH = path.join(RADIANT_DIR, 'config.json')
 
 /** What the UI needs to describe the current location honestly. */
 export function dataDirStatus () {
@@ -330,6 +379,15 @@ const DEFAULT_CONFIG = {
     { id: 'deepseek', name: 'DeepSeek', type: 'openai', baseUrl: 'https://api.deepseek.com', auth: 'key', removable: true, preset: true, hint: 'deepseek-chat & deepseek-reasoner. Key at platform.deepseek.com.' },
     { id: 'moonshot', name: 'Kimi (Moonshot)', type: 'openai', baseUrl: 'https://api.moonshot.ai/v1', auth: 'key', removable: true, preset: true, hint: 'Kimi models. Key at platform.moonshot.ai.' },
     { id: 'zai', name: 'GLM (Z.ai)', type: 'openai', baseUrl: 'https://api.z.ai/api/paas/v4', auth: 'key', removable: true, preset: true, hint: 'GLM-4.6 / 4.5. Key at z.ai — works with the GLM Coding Plan.' },
+    // ⚠️ MINIMAX HAS TWO DOMAINS AND THEY DO NOT SHARE ACCOUNTS. api.minimax.io
+    // is the international platform; api.minimaxi.com is the mainland-China one.
+    // A key bought on one returns 401 on the other, which reads like a bad key.
+    // ⚠️ AND A PRESET'S baseUrl IS NOT EDITABLE — ProviderRow renders it as a
+    // read-only div, so "change the address" is advice the UI cannot take. The
+    // action that exists is the Add provider row, which POSTs name + baseUrl and
+    // makes a custom-* provider. The hint names THAT, because a hint pointing at
+    // a field nobody can type in is worse than no hint at all.
+    { id: 'minimax', name: 'MiniMax', type: 'openai', baseUrl: 'https://api.minimax.io/v1', auth: 'key', removable: true, preset: true, hint: 'MiniMax-M3 (1M context) and the M2 series. This is MiniMax\'s international platform — get a key at platform.minimax.io. A key from the mainland-China platform will not work here: add a second provider below, any name, with the base URL https://api.minimaxi.com/v1.' },
     { id: 'mistral', name: 'Mistral', type: 'openai', baseUrl: 'https://api.mistral.ai/v1', auth: 'key', removable: true, preset: true, hint: 'Key at console.mistral.ai.' },
     { id: 'groq', name: 'Groq', type: 'openai', baseUrl: 'https://api.groq.com/openai/v1', auth: 'key', removable: true, preset: true, hint: 'Very fast inference. Key at console.groq.com.' },
     { id: 'together', name: 'Together', type: 'openai', baseUrl: 'https://api.together.xyz/v1', auth: 'key', removable: true, preset: true, hint: 'Open models. Key at api.together.ai.' },
@@ -399,7 +457,10 @@ const DEFAULT_CONFIG = {
     approveCommands: true,
     autoUpdateCheck: true,
     defaultModel: null,
-    defaultCwd: os.homedir()
+    defaultCwd: os.homedir(),
+    // Use Claude Code / Codex sessions and sign-ins already on this Mac. Off until turned on;
+    // allowRemote lets a phone or second Mac use them too. See server/cli-agents-routes.js.
+    cliAgents: { enabled: false, allowRemote: false, showModels: false }
   }
 }
 
@@ -621,13 +682,25 @@ function helperSays (cmd, target) {
 export function cloudStatus (dir) {
   const r = helperSays('ubiquity', dir)
   if (!r) return null
+  // ⚠️ THE FOLDER'S ERROR FLAG AGGREGATES ITS CHILDREN, AND ONE CHILD CHURNS.
+  // `.radiant-lock.*.json` is a heartbeat rewritten every 15s (see lock.js), so
+  // iCloud is perpetually mid-upload on it and flags a transient error — which
+  // lit "your setup is not reaching your other Macs" while config, sessions and
+  // skills were syncing perfectly. The banner is about the SETUP, so tie it to
+  // the setup: config.json. If the folder reports an error but config.json is
+  // clean, it is the heartbeat flapping, not your data, and we say nothing.
+  let error = r.error === 'yes'
+  if (error) {
+    const cfg = helperSays('ubiquity', path.join(dir, 'config.json'))
+    if (cfg && cfg.exists === 'true' && cfg.error !== 'yes') error = false
+  }
   return {
     exists: r.exists === 'true',
     ubiquitous: r.ubiquitous === 'true',
     uploaded: r.uploaded === 'true',
     uploading: r.uploading === 'true',
     excluded: r.excluded === 'true',
-    error: r.error === 'yes'
+    error
   }
 }
 
@@ -903,7 +976,8 @@ export function publicConfig (cfg) {
     // ⚠️ THE API SHAPE DOES NOT CHANGE WHEN THE STORAGE DOES. These live in one
     // file each now, but the app still receives the same arrays it always did,
     // so nothing in the UI had to be touched to move them off a shared blob.
-    skills: skillsStore.list(),
+    // each skill carries its category — saved if the person set one, guessed otherwise
+    skills: skillsStore.list().map(sk => ({ ...sk, category: categoryOf(sk), categoryGuessed: !SKILL_CATEGORIES.includes(sk.category) })),
     skillSuggestions: cfg.skillSuggestions || [],
     agents: agentsStore.list(),
     // The UI needs to SEE what was removed, or the library cannot offer it back
@@ -939,7 +1013,11 @@ export function publicConfig (cfg) {
     // on what is installed here, so they come from the machine-local file
     // rather than the synced one. Everything else follows the user between
     // Macs, which is the point of syncing.
-    settings: { ...cfg.settings, ...loadMachineSettings() }
+    settings: { ...cfg.settings, ...loadMachineSettings() },
+    // Voice has its own key slot (Settings → Voice), so it never depends on
+    // which OpenAI account the chats use. Only whether one is saved, never the key.
+    voiceKeySaved: Boolean(cfg.keys?.['openai-voice']),
+    geminiVoiceKeySaved: Boolean(cfg.keys?.['gemini-voice'])
   }
 }
 
@@ -951,7 +1029,7 @@ export function listSessions () {
     .map(f => {
       try {
         const s = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'))
-        return { id: s.id, title: s.title, model: s.model, provider: s.provider, cwd: s.cwd, agentId: s.agentId || null, projectId: s.projectId || null, pinned: Boolean(s.pinned), archived: Boolean(s.archived), updatedAt: s.updatedAt, messageCount: s.messages.length }
+        return { id: s.id, title: s.title, model: s.model, provider: s.provider, cwd: s.cwd, agentId: s.agentId || null, projectId: s.projectId || null, pinned: Boolean(s.pinned), archived: Boolean(s.archived), updatedAt: s.updatedAt, messageCount: s.messages.length, cli: s.cli ? { tool: s.cli.tool, id: s.cli.id } : null }
       } catch { return null }
     })
     .filter(Boolean)
@@ -989,10 +1067,26 @@ export function loadSession (id) {
   } catch { return null }
 }
 
+// ⚠️ WRITE THEN RENAME, LIKE EVERY OTHER STORE IN THIS FILE. This was the ONE
+// saver still calling fs.writeFileSync directly — config, projects, tasks,
+// loops, graphs, agents, skills and recipes all go through writeJsonAtomic, and
+// sessions, the largest and most frequently written files of the lot, did not.
+//
+// writeFileSync truncates the file to zero and refills it, so for the whole of
+// that window a reader gets a partial document. Sessions here run to 5 MB, the
+// window is real, and loadSession answers a parse failure with a silent `null` —
+// so the chat renders as empty and then, on the next read, comes back. Tony:
+// "a lot of context in the chat disappeared and then came back."
+//
+// A shared folder makes it far likelier rather than causing it: iCloud reads the
+// file to upload it, and a second Mac reads it to draw the same chat, so there
+// are more readers hitting that window. memory.js records this exact lesson for
+// a file two orders of magnitude smaller. rename is atomic; a reader sees the
+// old file or the new one and never half of either.
 export function saveSession (session) {
   ensureDirs()
   session.updatedAt = new Date().toISOString()
-  fs.writeFileSync(path.join(SESSIONS_DIR, session.id + '.json'), JSON.stringify(session, null, 2))
+  writeJsonAtomic(path.join(SESSIONS_DIR, session.id + '.json'), session)
 }
 
 // ---- tasks ----
@@ -1010,25 +1104,54 @@ export function saveSession (session) {
 // `review` are set by the run itself, from events the server already emits, so
 // a card cannot claim progress that did not happen.
 export const TASK_STATES = ['queued', 'working', 'blocked', 'review', 'done']
+export const TASK_PRIORITIES = ['none', 'low', 'medium', 'high', 'urgent']
+const FEED_CAP = 300   // comments and activity each; a card is not an archive
+
+// A task written before the board grew properties, comments and runs reads as
+// if it had always had them empty — no migration pass, no second format.
+function normalizeTask (t) {
+  if (!t) return t
+  if (!TASK_PRIORITIES.includes(t.priority)) t.priority = 'none'
+  if (!Array.isArray(t.labels)) t.labels = []
+  if (t.due === undefined) t.due = null
+  if (!Array.isArray(t.blockedBy)) t.blockedBy = []
+  if (!Array.isArray(t.comments)) t.comments = []
+  if (!Array.isArray(t.activity)) t.activity = []
+  if (!Array.isArray(t.runs)) t.runs = []
+  return t
+}
+
+/** One line in the task's history: who did what, when. */
+export function taskActivity (task, text, by = 'you') {
+  task.activity.push({ at: new Date().toISOString(), by, text })
+  if (task.activity.length > FEED_CAP) task.activity.splice(0, task.activity.length - FEED_CAP)
+}
+export function taskComment (task, text, author = 'you') {
+  const c = { id: 'c-' + Math.random().toString(36).slice(2, 10), author, text, at: new Date().toISOString() }
+  task.comments.push(c)
+  if (task.comments.length > FEED_CAP) task.comments.splice(0, task.comments.length - FEED_CAP)
+  return c
+}
 
 export function listTasks () {
   ensureDirs()
   return fs.readdirSync(TASKS_DIR)
     .filter(f => f.endsWith('.json'))
-    .map(f => { try { return JSON.parse(fs.readFileSync(path.join(TASKS_DIR, f), 'utf8')) } catch { return null } })
+    .map(f => { try { return normalizeTask(JSON.parse(fs.readFileSync(path.join(TASKS_DIR, f), 'utf8'))) } catch { return null } })
     .filter(Boolean)
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (b.createdAt || '').localeCompare(a.createdAt || ''))
 }
 
 export function loadTask (id) {
   if (!/^[a-z0-9-]+$/.test(id)) return null
-  try { return JSON.parse(fs.readFileSync(path.join(TASKS_DIR, id + '.json'), 'utf8')) } catch { return null }
+  try { return normalizeTask(JSON.parse(fs.readFileSync(path.join(TASKS_DIR, id + '.json'), 'utf8'))) } catch { return null }
 }
 
 export function saveTask (task) {
   ensureDirs()
   if (!/^[a-z0-9-]+$/.test(task.id)) throw new Error('bad task id')
   if (!TASK_STATES.includes(task.state)) throw new Error(`unknown task state: ${task.state}`)
+  normalizeTask(task)
   task.updatedAt = new Date().toISOString()
   writeJsonAtomic(path.join(TASKS_DIR, task.id + '.json'), task)
   return task

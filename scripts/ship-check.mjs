@@ -15,7 +15,8 @@
 // ship-sync agent covers that half.
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
+import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
@@ -88,6 +89,51 @@ if (!range) {
   )
 }
 
+// ── 3b. Do the README and the website know about it? ─────────────────────────
+// ⚠️ THE READ ME WAS KEPT, THE PUBLIC FACE WAS NOT. From 2026-09-10 to 09-27
+// forty releases went out; every one updated the in-app Read me, and neither
+// the GitHub README nor the Radiant page on templetongroup.dev heard about any
+// of them — the README still told people to bypass Gatekeeper on an app that
+// had long been notarized. Tony: "keep them updated on changes."
+// A release that adds a Read me entry must also touch README.md and the
+// website's Radiant page (outside its "on the download page" version bumps),
+// or say why not with a `Docs: n/a — <reason>` trailer (a bug fix, a polish).
+// iPhone-only work reaches the page when it reaches the App Store, not TestFlight.
+const SITE = path.join(os.homedir(), 'Projects/templeton-group-dev-website')
+if (range) {
+  const newEntry = tryGit('diff', range, '--', GUIDE_FILE).split('\n').some(l => /^\+\s*\['/.test(l))
+  // Docs written just after the tag still count for that release.
+  const docsRange = thisTag && prevTag ? `${prevTag}..HEAD` : range
+  const readmeTouched = tryGit('diff', '--name-only', docsRange, '--', 'README.md') !== ''
+  const since = tryGit('log', '-1', '--format=%cI', range.split('..')[0])
+  let siteTouched = null   // null = no checkout of the site on this machine
+  if (existsSync(SITE)) {
+    try {
+      const subjects = execFileSync('git', ['log', `--since=${since}`, '--format=%s', '--', 'showcase/radiant/index.html'], { cwd: SITE, encoding: 'utf8' })
+      siteTouched = subjects.split('\n').filter(Boolean).some(l => !/on the download page$/.test(l))
+    } catch { siteTouched = null }
+  }
+  // ⚠️ A TRAILER EXCUSES ITS OWN COMMIT, NOT THE RELEASE. Read per commit: the
+  // first version read the whole range, so a developer tool's "Docs: n/a" on
+  // one commit let a real feature in the next one through unannounced.
+  const entryCommits = tryGit('log', '--format=%H', docsRange, '--', GUIDE_FILE).split('\n').filter(Boolean)
+    .filter(h => tryGit('show', '--format=', h, '--', GUIDE_FILE).split('\n').some(l => /^\+\s*\['/.test(l)))
+  const docsExempt = entryCommits.length > 0 && entryCommits.every(h => /^Docs:\s*n\/a\b/im.test(tryGit('log', '-1', '--format=%B', h)))
+  const missing = [!readmeTouched && 'README.md', siteTouched === false && 'the website page'].filter(Boolean)
+  add(
+    'docs',
+    !newEntry || docsExempt || missing.length === 0,
+    !newEntry
+      ? `no new Read me entry in ${range}`
+      : docsExempt
+        ? 'new Read me entry; README and website declared unaffected via a Docs trailer'
+        : missing.length
+          ? `a new Read me entry, but ${missing.join(' and ')} not updated`
+          : `README${siteTouched === null ? ' updated (no website checkout here to check)' : ' and website page updated'}`,
+    `add the feature to README.md and to ${SITE}/showcase/radiant/index.html (push it and check the live page), or record why not with a "Docs: n/a — <reason>" commit trailer`
+  )
+}
+
 // ── 4. Does the released version match what's committed? ─────────────────────
 const pkgVersion = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
 const tagForPkg = tryGit('tag', '-l', `v${pkgVersion}`)
@@ -97,6 +143,23 @@ add(
   tagForPkg ? `v${pkgVersion} is tagged` : `package.json is ${pkgVersion} but there is no v${pkgVersion} tag`,
   `npm version <next> --no-git-tag-version && npm run build && git commit && git tag v${pkgVersion}`
 )
+
+// ── judged ───────────────────────────────────────────────────────────────────
+// The four checks above are facts. This one is a judgment — is the commit
+// message a why, is the Read me written for a person using the app — made by
+// Jev in a third of a second (scripts/ship-judge.mjs). It caught two entries
+// on its first run that talked about prompt caches and tool schemas to users.
+// Unreachable, it reports so and passes: a judge that is down must not block.
+{
+  const { spawnSync } = await import('node:child_process')
+  const r = spawnSync(process.execPath, [new URL('./ship-judge.mjs', import.meta.url).pathname, 'HEAD'], { encoding: 'utf8' })
+  const out = (r.stdout || '').trim()
+  const advisory = /cannot judge|nothing to judge/.test(out)
+  const bad = out.split('\n').filter(l => l.trim().startsWith('✗')).map(l => l.trim().slice(2).trim())
+  add('judged', advisory || r.status === 0,
+    advisory ? out.split('\n')[0] : (r.status === 0 ? 'commit message and Read me judged fit for a user' : `${bad.length} judgment(s) below the bar: ${bad.join(' · ')}`),
+    'rewrite the flagged text in plain words, for the person using the app, and commit again')
+}
 
 // ── report ───────────────────────────────────────────────────────────────────
 const failed = checks.filter(c => !c.ok)

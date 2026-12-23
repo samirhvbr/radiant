@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of Radiant
 
-**Current version:** `0.2.0`
-**Upstream:** `0.8.0` — templetongroup/radiant @ `ec27c82` (`master`, at tag `v0.8.0`)
+**Current version:** `0.2.1`
+**Upstream:** `0.9.72` — templetongroup/radiant @ `4c9bae7` (`master`, at tag `v0.9.72`)
 
 The **first semver in this file is ours**, and that is not cosmetic: the hooks,
 `release.sh` and `fleet.sh` all read the first semver
@@ -44,6 +44,14 @@ log and in [their GitHub Releases](https://github.com/templetongroup/radiant/rel
 Our history is kept here rather than in a `CHANGELOG.md` we would have to invent
 at the repository root, because a root changelog in a fork reads as *the
 project's* changelog and this one only speaks for our side of the remote.
+
+## 0.2.1 — 2026-12-23
+
+Synced to the upstream's `0.9.72` (`4c9bae7`), 201 commits after `0.8.0`. It
+merged clean, and this fork still owns exactly three files: `version.md`,
+`docs/repodocs.md` and `.continue/README.md`.
+
+Of those three, only this file changed: the two lines at the top and this entry.
 
 ## 0.2.0 — 2026-09-08
 

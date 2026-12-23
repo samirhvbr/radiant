@@ -214,9 +214,10 @@ export async function testServer (base, token) {
  */
 const REST_TIMEOUT_MS = 30000
 
-async function json (method, path, body) {
+// timeoutMs: a model turn (laying out a whiteboard, grouping notes) outlasts 30 s
+async function json (method, path, body, timeoutMs = REST_TIMEOUT_MS) {
   const ctl = new AbortController()
-  const timer = setTimeout(() => ctl.abort(), REST_TIMEOUT_MS)
+  const timer = setTimeout(() => ctl.abort(), timeoutMs)
   let res
   try {
     res = await fetch(apiUrl(path), {
@@ -267,6 +268,8 @@ async function json (method, path, body) {
 
 export const api = {
   browserExtension: () => json('GET', '/api/browser/extension'),
+  setVoiceKey: (key, provider) => json('PUT', '/api/voice/key', { key, ...(provider ? { provider } : {}) }),
+  saveVoiceTranscript: (sessionId, body) => json('POST', `/api/sessions/${sessionId}/voice`, body),
   getConfig: () => json('GET', '/api/config'),
   // ⚠️ ANNOUNCE HERE, NOT AT THE CALL SITES. Settings runs in its own Electron
   // window with its own copy of the config, so a change there is invisible to
@@ -289,6 +292,8 @@ export const api = {
   getStorage: () => json('GET', '/api/storage'),
   clearSessions: days => json('POST', '/api/storage/clear-sessions', { days }),
   getModels: () => json('GET', '/api/models'),
+  getPr: cwd => json('GET', '/api/pr' + (cwd ? ('?cwd=' + encodeURIComponent(cwd)) : '')),
+  getLoadedLocalModels: () => json('GET', '/api/local-models/loaded'),
   exportChat: (id, format) => json('GET', `/api/sessions/${id}/export?format=${format || 'json'}`),
   exportAllChats: () => json('GET', '/api/chats/export'),
   importChats: payload => json('POST', '/api/chats/import', payload),
@@ -309,6 +314,8 @@ export const api = {
   patchTask: (id, patch) => json('PATCH', `/api/tasks/${id}`, { ...patch, byUser: true }),
   deleteTask: id => json('DELETE', `/api/tasks/${id}`),
   startTask: id => json('POST', `/api/tasks/${id}/start`),
+  taskFeed: id => json('GET', `/api/tasks/${id}/feed`),
+  commentTask: (id, text) => json('POST', `/api/tasks/${id}/comments`, { text }),
 
   // ---- loops ----
   // ⚠️ `advance` IS THE WHOLE RUNNER. It answers with the next turn to run, and
@@ -358,6 +365,7 @@ export const api = {
   oauthStart: (id, opts) => json('POST', `/api/oauth/${id}/start`, opts || {}),
   oauthComplete: (id, code) => json('POST', `/api/oauth/${id}/complete`, { code }),
   oauthStatus: id => json('GET', `/api/oauth/${id}/status`),
+  oauthProblems: () => json('GET', '/api/oauth/problems'),
   oauthSignout: id => json('POST', `/api/oauth/${id}/signout`),
   oauthDeviceStart: (id, opts) => json('POST', `/api/oauth/${id}/device/start`, opts || {}),
   oauthDevicePoll: id => json('POST', `/api/oauth/${id}/device/poll`),
@@ -408,6 +416,8 @@ export const api = {
   getShare: () => json('GET', '/api/share'),
   setShare: enabled => json('POST', '/api/share', { enabled }),
   openFile: p => json('POST', '/api/open', { path: p }),
+  checkpointDiff: (id, from, to, file) => json('GET', `/api/sessions/${id}/checkpoint/diff?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&file=${encodeURIComponent(file)}`),
+  checkpointRestore: (id, sha) => json('POST', `/api/sessions/${id}/checkpoint/restore`, { sha }),
   answerQuestion: (id, answer) => json('POST', '/api/answer-question', { id, answer }),
   getMemory: () => json('GET', '/api/memory'),
   addMemory: text => json('POST', '/api/memory', { text }),
@@ -483,16 +493,20 @@ export async function cancelDownload (model) {
 }
 
 // POST /api/chat streams SSE back on the response body.
-export async function streamChat (sessionId, content, onEvent, skillIds) {
+export async function streamChat (sessionId, content, onEvent, skillIds, messageId) {
   const res = await fetch(apiUrl('/api/chat'), {
     method: 'POST',
     headers: authHeaders({ 'content-type': 'application/json' }),
-    body: JSON.stringify({ sessionId, content, ...(skillIds?.length ? { skillIds } : {}) })
+    body: JSON.stringify({ sessionId, content, ...(skillIds?.length ? { skillIds } : {}), ...(messageId ? { messageId } : {}) })
   })
   if (!res.ok) {
     let msg = `${res.status}`
-    try { msg = (await res.json()).error || msg } catch {}
-    throw new Error(msg)
+    let duplicate = false
+    try { const j = await res.json(); msg = j.error || msg; duplicate = Boolean(j.duplicate) } catch {}
+    const err = new Error(msg)
+    // The server already has this very message — not a failure to send.
+    err.duplicate = duplicate
+    throw err
   }
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -548,3 +562,97 @@ export function deviceNoun (platform) {
   if (platform && platform !== 'darwin') return 'computer'
   return 'Mac'
 }
+
+/**
+ * The one link that signs a phone in.
+ *
+ * ⚠️ THE ADDRESS ARRIVES IN TWO SHAPES. The Tailscale one is already a full
+ * https:// URL; the Wi-Fi one is a bare host:port, because the Mac-to-Mac field
+ * above wants it that way. Assuming either shape produces a link that looks
+ * right and does not resolve — https://192.168.1.4:5834 fails on a certificate
+ * that was never issued, and a scheme-less tailscale name is not a URL at all.
+ */
+export function phoneLink (address, token) {
+  const base = /^https?:\/\//i.test(address) ? address : `http://${address}`
+  return `${base.replace(/\/$/, '')}/?token=${encodeURIComponent(token)}`
+}
+
+/**
+ * The published Radiant Browser Bridge.
+ *
+ * ⚠️ ONE PLACE. This id was 31 characters in scripts/check-cws.mjs for weeks,
+ * one letter short of a real one, and nothing could tell — every check against
+ * it answered "unknown application", which is also what an unpublished item
+ * says. It is 32 letters a–p, verified against Chrome's update service on
+ * 2026-09-10, and everything in the app that needs it reads it from here.
+ */
+export const EXTENSION_ID = 'jhljglakgocklinpblgcoppljflnacfk'
+export const EXTENSION_STORE_URL = `https://chromewebstore.google.com/detail/${EXTENSION_ID}`
+
+export const computerAppsApi = {
+  list: () => json('GET', '/api/computer-apps'),
+  revoke: id => json('DELETE', `/api/computer-apps/${encodeURIComponent(id)}`)
+}
+
+export const cliApi = {
+  agents: fresh => json('GET', `/api/cli-agents${fresh ? '?fresh=1' : ''}`),
+  sessions: ({ tool, q, limit } = {}) => json('GET', `/api/cli-sessions?${new URLSearchParams({ ...(tool ? { tool } : {}), ...(q ? { q } : {}), limit: String(limit || 60) })}`),
+  importSession: (tool, id) => json('POST', '/api/cli-sessions/import', { tool, id })
+}
+
+/**
+ * The Changes panel (docs/changes-panel.md). A failure throws an Error whose
+ * message is already plain language; `e.body` keeps `output` (a commit hook's
+ * text) and `snapshotId`. Pass the last `revision` to `changes` to get a tiny
+ * `{ unchanged: true }` back when nothing moved.
+ */
+// The whiteboard (server/whiteboard-routes.js). Layout, group and unpack wait on one model turn.
+const SLOW = 180000
+export const whiteboardApi = {
+  list: () => json('GET', '/api/whiteboards'),
+  create: name => json('POST', '/api/whiteboards', { name }),
+  get: id => json('GET', `/api/whiteboards/${id}`),
+  save: (id, board, baseRev) => json('PUT', `/api/whiteboards/${id}`, { board, baseRev }),
+  remove: id => json('DELETE', `/api/whiteboards/${id}`),
+  layout: (id, request, layout) => json('POST', `/api/whiteboards/${id}/layout`, { request, layout }, SLOW),
+  group: id => json('POST', `/api/whiteboards/${id}/group`, null, SLOW),
+  unpack: (id, resultId) => json('POST', `/api/whiteboards/${id}/unpack`, { resultId }, SLOW),
+  hand: (id, noteIds) => json('POST', `/api/whiteboards/${id}/hand`, { noteIds }),
+  run: id => json('POST', `/api/whiteboards/${id}/run`),
+  ask: (id, itemIds, question) => json('POST', `/api/whiteboards/${id}/ask`, { itemIds, question }),
+  activity: id => json('GET', `/api/whiteboards/${id}/activity`),
+  stop: id => json('POST', `/api/whiteboards/${id}/stop`),
+  acceptResult: (id, pid) => json('POST', `/api/whiteboards/${id}/proposals/${pid}/accept-result`),
+  exportUrl: (id, format) => apiUrl(`/api/whiteboards/${id}/export?format=${format}`),
+  chat: id => json('GET', `/api/whiteboards/${id}/chat`),
+  asked: (id, noteIds) => json('POST', `/api/whiteboards/${id}/chat/asked`, { noteIds }),
+  changes: id => json('GET', `/api/whiteboards/${id}/chat/changes`),
+  told: id => json('POST', `/api/whiteboards/${id}/chat/told`),
+  clearMark: (id, noteId) => json('POST', `/api/whiteboards/${id}/clear-mark`, { noteId }),
+  sendTasks: (id, noteIds, start) => json('POST', `/api/whiteboards/${id}/send-tasks`, { noteIds, start }),
+  taskStates: id => json('GET', `/api/whiteboards/${id}/task-states`),
+  fromTasks: () => json('POST', '/api/whiteboards/from-tasks'),
+  tasksRefresh: id => json('GET', `/api/whiteboards/${id}/tasks-refresh`)
+}
+
+export const changesApi = {
+  changes: (id, rev) => json('GET', `/api/sessions/${id}/changes${rev ? `?rev=${encodeURIComponent(rev)}` : ''}`),
+  diff: (id, p, staged) => json('GET', `/api/sessions/${id}/changes/diff?path=${encodeURIComponent(p)}${staged === undefined ? '' : `&staged=${staged ? 1 : 0}`}`),
+  commit: (id, body) => json('POST', `/api/sessions/${id}/changes/commit`, body),
+  undo: (id, paths) => json('POST', `/api/sessions/${id}/changes/undo`, { paths, mode: 'discard' }),
+  summary: ids => json('GET', `/api/changes/summary?ids=${ids.join(',')}`),
+  undoRestore: (id, snapshotId) => json('POST', `/api/sessions/${id}/changes/undo/restore`, { snapshotId })
+}
+
+// Claude Code and Codex on this Mac (server/cli-agents-routes.js, docs/cli-agents.md).
+// Off until the person turns settings.cliAgents.enabled on; a 403 carries
+// e.body.code of 'cli-agents-disabled' or 'cli-agents-remote'.
+export const cliAgents = () => json('GET', '/api/cli-agents')
+export const cliSessions = ({ tool, q, limit } = {}) => {
+  const p = new URLSearchParams()
+  if (tool) p.set('tool', tool)
+  if (q) p.set('q', q)
+  if (limit) p.set('limit', String(limit))
+  return json('GET', '/api/cli-sessions' + (p.toString() ? `?${p}` : ''))
+}
+export const importCliSession = (tool, id) => json('POST', '/api/cli-sessions/import', { tool, id })

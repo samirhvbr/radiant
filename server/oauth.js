@@ -189,7 +189,12 @@ export async function refreshToken (providerId, tok) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: tok.refresh, client_id: p.clientId })
   })
-  if (!res.ok) throw new Error(isTransient(res.status) ? `${p.label} servers are temporarily unavailable (${res.status}) — try again shortly.` : `refresh failed (${res.status})`)
+  if (!res.ok) {
+    const transient = isTransient(res.status) || res.status === 429
+    const e = new Error(transient ? `${p.label} servers are temporarily unavailable (${res.status}) — try again shortly.` : `Your ${p.label} sign-in has expired. Sign in again in Settings → Providers.`)
+    e.permanent = !transient
+    throw e
+  }
   const json = await res.json()
   return {
     access: json.access_token,
@@ -288,32 +293,67 @@ async function refreshNous (tok) {
     headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-nous-refresh-token': tok.refresh },
     body: new URLSearchParams({ grant_type: 'refresh_token', client_id: p.clientId })
   })
-  if (!res.ok) throw new Error(`Nous session expired — sign in again (${res.status})`)
+  if (!res.ok) throw Object.assign(new Error(`Nous session expired — sign in again (${res.status})`), { permanent: !isTransient(res.status) && res.status !== 429 })
   const j = await res.json()
   return { access: j.access_token, refresh: j.refresh_token || tok.refresh, expires: Date.now() + (j.expires_in ? j.expires_in * 1000 : 300_000) }
+}
+
+// ⚠️ ONE REFRESH PER PROVIDER AT A TIME. Refresh tokens are single-use (Nous
+// says so outright; OpenAI rotates too), and parallel graph nodes or a chat plus
+// its title call each found the token expired and each refreshed with the same
+// refresh token — the second was refused and reported "session expired" though
+// nothing had. Concurrent callers now share one refresh, and a caller holding an
+// older copy of the config gets the token already minted instead of spending a
+// dead refresh token.
+const refreshing = new Map() // providerId -> Promise<fresh token record>
+const minted = new Map()     // providerId -> newest token record this process got
+
+// ⚠️ A DEAD SIGN-IN WAS SILENT AND HAMMERED. Anthropic refused Tony's refresh token
+// ("not found or invalid") from Oct 16; every model-list load retried it, the error was
+// swallowed, the whole Anthropic group vanished, and Settings still said "✓ subscription".
+// "why did anthropic subscription disappear?" The failure is now remembered against the
+// refresh token that failed: a refused one is not retried until a new sign-in replaces it,
+// a temporary one waits 5 minutes, and signInProblem() lets the UI say so.
+const renewFailures = new Map() // providerId -> { refresh, message, permanent, at }
+export function signInProblem (providerId, config) {
+  const tok = config.oauth?.[providerId]
+  const f = renewFailures.get(providerId)
+  return tok && f && f.refresh === tok.refresh ? f.message : null
 }
 
 // returns a valid access token, refreshing in-place on config if near expiry
 export async function validAccessToken (providerId, config, saveConfig) {
   const tok = config.oauth?.[providerId]
   if (!tok) return null
-  // Copilot: re-mint the short-lived Copilot token from the stored GitHub token.
-  if (providerId === 'copilot') {
-    if (tok.expires - Date.now() > 120_000) return tok.access
-    const cop = await exchangeCopilot(tok.github)
-    config.oauth.copilot = { github: tok.github, access: cop.token, expires: cop.expires }
-    saveConfig(config)
-    return cop.token
-  }
-  // Nous invoke JWTs are short-lived; refresh with a wider skew and its own flow.
-  const skew = providerId === 'nousresearch' ? 130_000 : 60_000
+  // Copilot re-mints from the GitHub token; Nous invoke JWTs are short-lived.
+  const skew = providerId === 'copilot' ? 120_000 : providerId === 'nousresearch' ? 130_000 : 60_000
   if (tok.expires - Date.now() > skew) return tok.access
-  const fresh = providerId === 'nousresearch'
-    ? await refreshNous(tok)
-    : OAUTH_PROVIDERS[providerId]?.mode === 'device'
-      ? await refreshDevice(providerId, tok)
-      : await refreshToken(providerId, tok)
+  const newer = minted.get(providerId)
+  if (newer && newer.expires > tok.expires && newer.expires - Date.now() > skew) { config.oauth[providerId] = newer; return newer.access }
+  const failed = renewFailures.get(providerId)
+  if (failed && failed.refresh === tok.refresh && (failed.permanent || Date.now() - failed.at < 5 * 60_000)) throw new Error(failed.message)
+  let job = refreshing.get(providerId)
+  if (!job) {
+    job = (async () => {
+      const fresh = providerId === 'copilot'
+        ? await exchangeCopilot(tok.github).then(cop => ({ github: tok.github, access: cop.token, expires: cop.expires }))
+        : providerId === 'nousresearch'
+          ? await refreshNous(tok)
+          : OAUTH_PROVIDERS[providerId]?.mode === 'device'
+            ? await refreshDevice(providerId, tok)
+            : await refreshToken(providerId, tok)
+      renewFailures.delete(providerId)
+      minted.set(providerId, fresh)
+      config.oauth[providerId] = fresh
+      saveConfig(config)
+      return fresh
+    })().catch(e => {
+      renewFailures.set(providerId, { refresh: tok.refresh, message: e.message, permanent: Boolean(e.permanent), at: Date.now() })
+      throw e
+    }).finally(() => refreshing.delete(providerId))
+    refreshing.set(providerId, job)
+  }
+  const fresh = await job
   config.oauth[providerId] = fresh
-  saveConfig(config)
   return fresh.access
 }

@@ -1,4 +1,6 @@
+import { approvedApps, revokeApp } from './computer-apps.js'
 import express from 'express'
+import { snapshot as ckSnapshot, changes as ckChanges, fileDiff as ckFileDiff, restore as ckRestore, eligible as ckEligible } from './checkpoints.js'
 import { listGatewayAgents } from './openclaw.js'
 import http from 'http'
 import crypto from 'crypto'
@@ -11,12 +13,22 @@ import { fileURLToPath } from 'url'
 import { WebSocketServer } from 'ws'
 import pty from 'node-pty'
 import { execSync, spawn } from 'child_process'
-import { RADIANT_DIR, DIR_POINTER, defaultDataDir, dataDirStatus, loadConfig, saveConfig, publicConfig, listSessions, loadSession, saveSession, deleteSession, searchSessions, upsertCredential, activateAccount, removeAccount, SESSIONS_DIR, listProjects, getProject, saveProject, deleteProject, migrateProjects, agentsStore, skillsStore, recipesStore, cloudStatus, MACHINE_KEYS, saveMachineSettings, skillLibrary, inspectSkillFolder, resolveSkillDir, USER_SKILLS_ROOT, repairCloudFolder, builtinAgent, listTasks, loadTask, saveTask, deleteTask, TASK_STATES, listLoops, loadLoop, saveLoop, deleteLoop, LOOP_STATES, listGraphs, loadGraph, saveGraph, deleteGraph, saveTurnSession } from './config.js'
-import { runTurn, listModels } from './providers.js'
-import { OAUTH_PROVIDERS, buildAuthUrl, completePaste, startLoopback, validAccessToken, startDevice, pollDevice } from './oauth.js'
+import { RADIANT_DIR, DIR_POINTER, CONFIG_PATH, defaultDataDir, dataDirStatus, loadConfig, saveConfig as writeConfig, publicConfig, listSessions, loadSession, saveSession, deleteSession, searchSessions, upsertCredential, activateAccount, removeAccount, SESSIONS_DIR, listProjects, getProject, saveProject, deleteProject, migrateProjects, agentsStore, skillsStore, recipesStore, cloudStatus, MACHINE_KEYS, saveMachineSettings, skillLibrary, inspectSkillFolder, resolveSkillDir, USER_SKILLS_ROOT, repairCloudFolder, builtinAgent, listTasks, loadTask, saveTask, deleteTask, TASK_STATES, TASK_PRIORITIES, taskActivity, taskComment, listLoops, loadLoop, saveLoop, deleteLoop, LOOP_STATES, listGraphs, loadGraph, saveGraph, deleteGraph, saveTurnSession , loadProjectRules } from './config.js'
+import { runTurn, listModels, JEV_ROUTER } from './providers.js'
+import { checkVoiceRequest, liveSessionBody, createLiveSession, voiceKey, VOICE_ADDENDUM } from './voice.js'
+import { geminiVoiceKey, checkGeminiVoiceRequest, geminiSetupFrame, mintEphemeralToken, geminiLiveModel, GEMINI_WS_URL, GEMINI_LIVE_MODELS, GEMINI_LIVE_VOICES, GEMINI_RATE_IN_PER_MINUTE, GEMINI_RATE_OUT_PER_MINUTE } from './voice-gemini.js'
+import { addressing, groupPersona } from './group.js'
+import { shouldFallBack, fallbackNotice } from './fallback.js'
+import { OAUTH_PROVIDERS, buildAuthUrl, completePaste, startLoopback, validAccessToken, startDevice, pollDevice, signInProblem } from './oauth.js'
 import { checkForUpdate } from './updater.js'
 import { ollamaBin, hermesBin, SPAWN_ENV } from './ollama.js'
 import { commandRisk } from './util.js'
+import { claimLock, beatLock, releaseLock, describeHolder, sweepLegacyLocks, BEAT_MS } from './lock.js'
+import { prStatus } from './pr.js'
+import { registerGitRoutes } from './git-changes-routes.js'
+import { registerWhiteboardRoutes } from './whiteboard-routes.js'
+import { whiteboardTool, beforeChatTurn } from './whiteboard-tool.js'
+const LOCK_HOST = computerName()   // "Tony's Home MBP M4", not a DNS name
 import { IS_MAC, openCommand, chromeBinary, tailscaleBinary, defaultShell, cpuName, osVersion as osProductVersion, computerName } from './platform.js'
 import { listFacts, addFacts, addFactManual, deleteFact, clearFacts, relevantFacts } from './memory.js'
 import { shouldReflect, reflectionPrompt, parseProposal, addSuggestion } from './skillsmith.js'
@@ -25,7 +37,7 @@ import {
   normalizeGoal, hasGoalCheck, goalPrompt, resetSteps,
   normalizeSchedule, nextRunAt, isDue, afterRun
 } from './loop-rules.js'
-import { normalizeNode, planLayers, suspectEdges, toMermaid, draftPrompt, readDraft, DEFAULT_CONCURRENCY } from './graph-rules.js'
+import { normalizeNode, planLayers, suspectEdges, toMermaid, draftPrompt, readDraft, DEFAULT_CONCURRENCY, checkNodes, normalizeRepeat } from './graph-rules.js'
 import { runGraph, isRunning, liveRun, stopGraph } from './graph-run.js'
 
 const PORT = Number(process.env.RADIANT_PORT || 5834)
@@ -57,6 +69,39 @@ const APP_VERSION = (() => {
 })()
 
 let config = loadConfig()
+
+// ⚠️ FIVE MACS, ONE FOLDER, AND EVERY SERVER HELD ITS OWN COPY. Each Radiant
+// loaded config.json once and wrote its whole in-memory copy back on every
+// change — so a theme picked on this Mac was overwritten by the next save on
+// any other Mac, whose copy still had the old theme. The banner's answer was
+// "quit one of them". Tony: "I have 5 macs. youre telling me i need to quit
+// radiant on each one to work on another mac?" No.
+//
+// The fix is freshness, not exclusivity: the file is watched, and a write that
+// is not ours (iCloud carrying another Mac's save) is loaded into memory the
+// moment it lands, so the next save here carries it forward. What remains is
+// last-writer-wins within iCloud's few seconds of propagation, which is the
+// honest limit of a shared folder and is stated in Settings → Devices.
+// fs.watchFile polls, deliberately: fs.watch on an iCloud folder misses events.
+let configRev = 1
+let ownConfigHash = null
+const hashOf = raw => crypto.createHash('sha1').update(raw).digest('hex')
+function saveConfig (cfg, opts) {
+  writeConfig(cfg, opts)
+  try { ownConfigHash = hashOf(fs.readFileSync(CONFIG_PATH, 'utf8')) } catch {}
+  configRev++
+}
+try { ownConfigHash = hashOf(fs.readFileSync(CONFIG_PATH, 'utf8')) } catch {}
+fs.watchFile(CONFIG_PATH, { interval: 4000 }, () => {
+  let raw
+  try { raw = fs.readFileSync(CONFIG_PATH, 'utf8') } catch { return }
+  const h = hashOf(raw)
+  if (h === ownConfigHash) return          // our own write coming back
+  try { JSON.parse(raw) } catch { return } // a half-synced file; the next tick sees the whole one
+  config = loadConfig()
+  ownConfigHash = h
+  configRev++
+})
 // Projects used to live in config.json. Move them to one file each before
 // anything reads them, so a second Mac cannot overwrite the whole list.
 migrateProjects(config)
@@ -308,8 +353,27 @@ function hostAddresses () {
 
 // in-flight turn state
 const activeTurns = new Map() // sessionId -> { controller }
+const rulesNoticed = new Map() // sessionId -> the rules-file signature last announced, so it is said once
 const pendingApprovals = new Map() // callId -> resolve(bool)
 const pendingQuestions = new Map() // questionId -> resolve(answer string)
+
+// A quiet "thinking" phase or a slow tool call can leave an SSE connection with
+// no bytes flowing for a minute or more. A local client never notices, but a
+// remote one — this Mac reached from another over Tailscale, say — often routes
+// through NAT traversal or a DERP relay, and both commonly reap connections
+// that go idle that long, which silently drops the turn (res 'close' below,
+// same path recordTurnStopped now explains) well before either side did
+// anything wrong. A small periodic comment line keeps real bytes moving so
+// those hops never see the connection as idle in the first place.
+function startHeartbeat (res) {
+  // ⚠️ `destroyed`, NOT `writableEnded`. After a client vanishes, writableEnded
+  // stays FALSE (nobody called res.end()) while destroyed is already true —
+  // measured, not assumed — so the writableEnded guard never fires and the
+  // pings keep going into a dead socket until the turn unwinds. Node swallows
+  // them rather than throwing, so this is tidiness, not a crash.
+  const timer = setInterval(() => { if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n') }, 20000)
+  return () => clearInterval(timer)
+}
 
 // Reload config from disk before handling config-touching requests, so a second
 // instance (or a stale in-memory copy) can't clobber another's keys/oauth when
@@ -361,7 +425,7 @@ app.use('/api', (req, res, next) => {
 })
 
 // ---------- config ----------
-app.get('/api/config', (req, res) => res.json(publicConfig(config)))
+app.get('/api/config', (req, res) => res.json({ ...publicConfig(config), rev: configRev, sharing, sharingText: describeHolder(sharing, LOCK_HOST) }))
 
 app.put('/api/settings', (req, res) => {
   // ⚠️ SPLIT THE SAVE. Anything in MACHINE_KEYS describes this Mac — which model
@@ -369,6 +433,11 @@ app.put('/api/settings', (req, res) => {
   // to a file outside the shared folder. Writing them into config.json would
   // mean picking a model on one Mac changes it on a Mac that does not have it.
   const body = req.body || {}
+  // cliAgents decides whether this Mac's Claude Code / Codex history is readable, so
+  // only the Mac itself changes it (a device on the network cannot switch it on).
+  if ('cliAgents' in body) { if (isLocalRequest(req)) body.cliAgents = normalizeCliSettings(body.cliAgents, loadMachineSettings().cliAgents); else delete body.cliAgents }
+  // the always-allowed apps are written only by the approval card, never by a settings save
+  delete body.computerApps
   const machine = {}
   for (const k of MACHINE_KEYS) if (k in body) machine[k] = body[k]
   if (Object.keys(machine).length) saveMachineSettings(machine)
@@ -506,7 +575,9 @@ app.post('/api/mcp', (req, res) => {
 app.patch('/api/mcp/:id', async (req, res) => {
   const s = (config.mcpServers || []).find(x => x.id === req.params.id)
   if (!s) return res.status(404).json({ error: 'not found' })
-  for (const k of ['name', 'command', 'args', 'url', 'enabled']) if (k in req.body) s[k] = req.body[k]
+  for (const k of ['name', 'command', 'args', 'url', 'enabled', 'token']) if (k in req.body) s[k] = req.body[k]
+  if ('args' in req.body && !Array.isArray(s.args)) s.args = s.args ? String(s.args).split(' ').filter(Boolean) : []
+  s.transport = s.url ? 'http' : 'stdio'
   // env values are redacted on the way out, so they come back empty. An empty
   // value means "unchanged", not "erase it" — otherwise editing a server's name
   // would silently wipe the credentials it runs with.
@@ -775,7 +846,37 @@ app.post('/api/chats/import', (req, res) => {
 // Radiant has no account and no server of ours. "Sync across devices" is
 // therefore a folder question, not an identity question: put the data
 // directory somewhere your other Macs already see.
-app.get('/api/data-dir', (req, res) => res.json(dataDirStatus()))
+// ⚠️ SAY WHEN A SECOND MAC IS ON THIS FOLDER. Settings has always warned that
+// "two copies of Radiant writing to the same folder at once will overwrite each
+// other" — in a hint, inside a collapsed section, which nobody reads before it
+// matters. Nothing detected it, so the first sign was work quietly going
+// missing. This notices, and deliberately does NOT block: refusing to start
+// would lock someone out of their own chats over a lock that a crash or a slow
+// iCloud sync could get wrong, and "you cannot reach your work" is a worse
+// outcome than the race it prevents.
+let sharing = null
+function refreshLock (first) {
+  if (first) { const swept = sweepLegacyLocks(RADIANT_DIR); if (swept) console.log(`[radiant] cleared ${swept} old iCloud lock file(s)`) }
+  const r = first ? claimLock(RADIANT_DIR, { host: LOCK_HOST }) : beatLock(RADIANT_DIR, { host: LOCK_HOST })
+  const was = sharing?.host || null
+  sharing = r.contested ? r.holder : null
+  if (sharing && sharing.host !== was) console.log(`[radiant] ${describeHolder(sharing, LOCK_HOST)}`)
+  return sharing
+}
+refreshLock(true)
+const lockBeat = setInterval(() => refreshLock(false), BEAT_MS)
+lockBeat.unref?.()
+for (const sig of ['exit', 'SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { try { releaseLock(RADIANT_DIR, LOCK_HOST) } catch {} ; if (sig !== 'exit') process.exit(0) })
+}
+
+app.get('/api/data-dir', (req, res) => res.json({ ...dataDirStatus(), sharing, sharingText: describeHolder(sharing, LOCK_HOST) }))
+
+// The current branch's PR + CI, for the row above the composer. Read-only; hides
+// itself when there is nothing to show. cwd comes from the chat's workspace.
+app.get('/api/pr', async (req, res) => {
+  try { res.json(await prStatus(req.query.cwd || null)) } catch (e) { res.json({ show: false, reason: 'error' }) }
+})
 
 // Repair an iCloud folder macOS never adopted. See repairCloudFolder — the old
 // folder is kept, and any doubt rolls the whole thing back.
@@ -1234,8 +1335,9 @@ app.get('/api/usage', async (req, res) => {
     const fetcher = USAGE[id]
     if (fetcher) {
       try { windows = await fetcher(await validAccessToken(id, config, saveConfig)) } catch {}
-    }
-    out.push({ provider: id, label, kind: 'subscription', windows, reportsUsage: Boolean(fetcher) })
+    } else await validAccessToken(id, config, saveConfig).catch(() => null)
+    // a refused renewal shows as "sign-in expired", not a green "signed in" over a dead login
+    out.push({ provider: id, label, kind: 'subscription', windows, reportsUsage: Boolean(fetcher), expired: Boolean(signInProblem(id, config)) })
   }
   res.json({ items: out })
 })
@@ -1283,6 +1385,31 @@ async function claudeUsage (token) {
 }
 
 // open a file/folder in the OS default app (for the "files changed" chips)
+// ⚠️ THE PREVIEW PANE READS FILES; IT DOES NOT BROWSE THE DISK. A file the
+// agent wrote (or one the user typed into the address field) is served for
+// the right panel's Preview tab, read-only, with a content type from its
+// extension. Only files under the user's home or a session's working folder,
+// never dotfiles, never anything outside — this endpoint is reachable from a
+// paired phone, and a path is attacker-shaped input.
+app.get('/api/preview', (req, res) => {
+  const p = path.resolve(String(req.query.path || '').replace(/^~(?=\/|$)/, os.homedir()))
+  const roots = [os.homedir(), os.tmpdir(), '/tmp', ...listSessions().map(s => s.cwd).filter(Boolean)].map(r => path.resolve(r))
+  const inside = roots.some(r => p === r || p.startsWith(r + path.sep))
+  if (!p || !inside || p.split(path.sep).some(seg => seg.startsWith('.') && seg !== '.' && seg !== '..')) return res.status(403).json({ error: 'not previewable' })
+  let st
+  try { st = fs.statSync(p) } catch { return res.status(404).json({ error: 'no such file' }) }
+  if (!st.isFile()) return res.status(400).json({ error: 'not a file' })
+  if (st.size > 32 * 1024 * 1024) return res.status(413).json({ error: 'too large to preview' })
+  const types = { html: 'text/html', htm: 'text/html', md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf', json: 'application/json', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', csv: 'text/plain' }
+  const ext = path.extname(p).slice(1).toLowerCase()
+  res.setHeader('content-type', (types[ext] || 'text/plain') + '; charset=utf-8')
+  res.setHeader('last-modified', st.mtime.toUTCString())
+  res.setHeader('etag', `"${st.size}-${Math.floor(st.mtimeMs)}"`)
+  res.setHeader('cache-control', 'no-store')
+  if (req.method === 'HEAD') return res.end()
+  fs.createReadStream(p).pipe(res)
+})
+
 app.post('/api/open', (req, res) => {
   const p = String(req.body?.path || '')
   if (!p || !fs.existsSync(p)) return res.status(400).json({ error: 'no such file' })
@@ -1327,7 +1454,7 @@ app.post('/api/skills', (req, res) => {
 app.patch('/api/skills/:id', (req, res) => {
   const sk = skillsStore.get(req.params.id)
   if (!sk) return res.status(404).json({ error: 'not found' })
-  for (const k of ['name', 'description', 'content', 'enabled']) {
+  for (const k of ['name', 'description', 'content', 'enabled', 'category']) {
     if (k in req.body) sk[k] = req.body[k]
   }
   skillsStore.save(sk)
@@ -1542,8 +1669,22 @@ app.post('/api/oauth/:id/device/poll', async (req, res) => {
 })
 
 // poll whether a loopback sign-in has landed
-app.get('/api/oauth/:id/status', (req, res) => {
-  res.json({ signedIn: Boolean(config.oauth[req.params.id]) })
+// `expired` tries the renewal (once — oauth.js remembers a refusal), so Settings can say
+// "sign-in expired" instead of a green tick over a login that no longer works.
+app.get('/api/oauth/:id/status', async (req, res) => {
+  const id = req.params.id
+  if (!config.oauth[id]) return res.json({ signedIn: false })
+  await validAccessToken(id, config, saveConfig).catch(() => null)
+  const problem = signInProblem(id, config)
+  res.json({ signedIn: true, expired: Boolean(problem), problem })
+})
+
+// subscriptions whose renewal failed, for the model menu: a group that just vanished
+// read as "Radiant lost Anthropic", not "your Claude sign-in needs redoing"
+app.get('/api/oauth/problems', async (req, res) => {
+  const subs = config.providers.filter(p => config.oauth[p.id] && !config.keys[p.id])
+  await Promise.all(subs.map(p => validAccessToken(p.id, config, saveConfig).catch(() => null)))
+  res.json(subs.map(p => ({ provider: p.id, providerName: p.name, problem: signInProblem(p.id, config) })).filter(x => x.problem))
 })
 
 app.post('/api/oauth/:id/signout', (req, res) => {
@@ -1555,6 +1696,21 @@ app.post('/api/oauth/:id/signout', (req, res) => {
 })
 
 // ---------- models ----------
+// Claude Code and Codex as backends (server/cli-agents-routes.js): list/import their saved
+// sessions, offer them in the model list, and run a chat through them. Off until turned on.
+// (Imported here, mid-file, so a concurrent edit to the import block above cannot collide.)
+import { registerCliAgentRoutes, normalizeCliSettings } from './cli-agents-routes.js'
+import { loadMachineSettings } from './config.js'
+// apps the agent may always control on the desktop (server/computer-apps.js). Listing and
+// revoking only; granting happens through the approval card in a chat, never here.
+app.get('/api/computer-apps', (req, res) => res.json({ supported: process.platform === 'darwin', always: approvedApps() }))
+app.delete('/api/computer-apps/:id', (req, res) => res.json({ always: revokeApp(req.params.id) }))
+
+const cliAgents = registerCliAgentRoutes(app, {
+  getCliSettings: () => loadMachineSettings().cliAgents, // fresh each time: PUT /api/settings writes the machine file, not `config`
+  loadSession, saveSession, listSessions, isLocalRequest
+})
+
 app.get('/api/models', async (req, res) => {
   const results = await Promise.all(config.providers.map(async p => {
     const hasKey = Boolean(config.keys[p.id])
@@ -1563,10 +1719,12 @@ app.get('/api/models', async (req, res) => {
     const accessToken = hasOAuth ? await validAccessToken(p.id, config, saveConfig).catch(() => null) : null
     const prov = (p.id === 'qwen' && config.oauth.qwen?.apiBase) ? { ...p, baseUrl: config.oauth.qwen.apiBase } : p
     const models = await listModels(prov, config.keys[p.id], accessToken, hasOAuth ? config.oauth[p.id]?.accountId : null)
-    models.sort((a, b) => a.id.localeCompare(b.id))
+    // Jev Router leads OpenRouter's list: it picks the model for each message,
+    // so it is the one to try first, not one of 400 to scroll past.
+    models.sort((a, b) => (b.id === JEV_ROUTER) - (a.id === JEV_ROUTER) || a.id.localeCompare(b.id))
     return models.map(m => ({ ...m, provider: p.id, providerName: p.name }))
   }))
-  res.json(results.flat())
+  res.json([...results.flat(), ...(await cliAgents.modelEntries(req))])
 })
 
 // ---------- local models (Ollama) ----------
@@ -1600,6 +1758,73 @@ app.get('/api/dictate', async (req, res) => {
   startDictation(req, res, String(req.query.locale || 'en-US'))
 })
 
+// The spoken conversation, saved into the chat when the call ends: rows of
+// who said what, and the minutes. Role "voice"; the model reads it as text.
+app.post('/api/sessions/:id/voice', (req, res) => {
+  const s = loadSession(req.params.id)
+  if (!s) return res.status(404).json({ error: 'not found' })
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows
+    .filter(r => r && (r.who === 'you' || r.who === 'radiant') && typeof r.text === 'string' && r.text.trim())
+    .map(r => ({ who: r.who, text: r.text.trim().slice(0, 4000), startMs: Number(r.startMs) || 0, endMs: Number(r.endMs) || 0 }))
+    .slice(0, 500) : []
+  if (!rows.length) return res.json(s)
+  s.messages.push({ role: 'voice', rows, seconds: Number(req.body?.seconds) || null, at: new Date().toISOString() })
+  saveSession(s)
+  res.json(s)
+})
+
+// The key voice uses, in its own slot. Saved through the same config writer as
+// every other key; never read back, only whether it is there.
+app.put('/api/voice/key', (req, res) => {
+  // Two voices, two keys. `slot` names which one; the default stays
+  // openai-voice so an older client that does not send it is unchanged.
+  const slot = req.body?.provider === 'gemini' ? 'gemini-voice' : 'openai-voice'
+  const key = String(req.body?.key || '').trim()
+  if (key) config.keys[slot] = key
+  else delete config.keys[slot]
+  saveConfig(config)
+  res.json(publicConfig(config))
+})
+
+// The Gemini half of voice: mint a short-lived token and hand the renderer the
+// socket URL and the setup frame. The API key never leaves this process.
+app.post('/api/voice/gemini/session', async (req, res) => {
+  config = loadConfig()
+  const apiKey = geminiVoiceKey(config)
+  const bad = checkGeminiVoiceRequest({ settings: config.settings, apiKey })
+  if (bad) return res.status(bad.status).json({ error: bad.error })
+  const session = req.body?.sessionId ? loadSession(req.body.sessionId) : null
+  try {
+    const model = geminiLiveModel(config.settings)
+    const token = await mintEphemeralToken({ apiKey, model })
+    res.status(201).json({
+      token,
+      wsUrl: GEMINI_WS_URL,
+      setup: geminiSetupFrame({ session, settings: config.settings, host: LOCK_HOST })
+    })
+  } catch (e) {
+    res.status(502).json({ error: e.message })
+  }
+})
+
+// A spoken conversation over a chat: GPT-Live in front, this server's turn
+// behind. Optional (settings.voice.enabled) and keyed with the OpenAI key.
+app.post('/api/voice/session', async (req, res) => {
+  config = loadConfig()
+  const apiKey = voiceKey(config)
+  const bad = checkVoiceRequest({ settings: config.settings, apiKey, sdp: req.body?.sdp, signedIn: Boolean(config.oauth?.openai) })
+  if (bad) return res.status(bad.status).json({ error: bad.error })
+  const session = req.body?.sessionId ? loadSession(req.body.sessionId) : null
+  const provider = config.providers.find(p => p.id === 'openai')
+  try {
+    const body = liveSessionBody({ session, settings: config.settings, host: LOCK_HOST, sdp: req.body.sdp })
+    const result = await createLiveSession({ apiKey, body, baseUrl: provider?.baseUrl || 'https://api.openai.com/v1' })
+    res.status(201).json(result)
+  } catch (e) {
+    res.status(502).json({ error: e.message })
+  }
+})
+
 app.post('/api/dictate/stop', async (req, res) => {
   const { stopDictation } = await import('./dictate.js')
   stopDictation()
@@ -1609,13 +1834,13 @@ app.post('/api/dictate/stop', async (req, res) => {
 // Where the extension lives on disk, so Settings can tell you the folder to load
 // and say whether Chrome has it.
 app.get('/api/browser/extension', async (req, res) => {
-  const { extensionConnected } = await import('./chrome-ext.js')
+  const { extensionStatus } = await import('./chrome-ext.js')
   const candidates = [
     path.join(__dirname, '..', 'extension'),
     path.join(process.resourcesPath || '', 'extension')
   ]
   const dir = candidates.find(p => { try { return fs.existsSync(path.join(p, 'manifest.json')) } catch { return false } }) || null
-  res.json({ connected: extensionConnected(), dir })
+  res.json({ ...extensionStatus(), dir })
 })
 
 app.get('/api/browser/status', async (req, res) => {
@@ -1805,6 +2030,29 @@ app.get('/api/local-models', async (req, res) => {
     const r = await fetch(`${OLLAMA}/api/tags`, { signal: AbortSignal.timeout(4000) })
     const data = await r.json()
     res.json({ running: true, models: (data.models || []).map(m => ({ name: m.name, sizeGB: +(m.size / 1024 ** 3).toFixed(1) })) })
+  } catch {
+    res.json({ running: false, models: [] })
+  }
+})
+
+// What Ollama has LOADED right now, and with how much context. This is the
+// number that costs the memory: Ollama sizes it from the machine's RAM (48 GB
+// or more gets 256k), so a big Mac can quietly reserve a 262144-token KV cache
+// and take 59 GB for one model. Radiant cannot set it — the OpenAI-compatible
+// /v1 endpoint has no such option — so Settings shows it and says where it
+// lives, rather than leaving people to guess which app is at fault.
+app.get('/api/local-models/loaded', async (req, res) => {
+  try {
+    const r = await fetch(`${OLLAMA}/api/ps`, { signal: AbortSignal.timeout(4000) })
+    const data = await r.json()
+    res.json({
+      running: true,
+      models: (data.models || []).map(m => ({
+        name: m.name || m.model,
+        context: m.context_length || null,
+        sizeGB: m.size ? +(m.size / 1024 ** 3).toFixed(1) : null
+      }))
+    })
   } catch {
     res.json({ running: false, models: [] })
   }
@@ -2032,6 +2280,9 @@ const TASK_ID = () => 'task-' + Math.random().toString(36).slice(2, 10)
 // loop, because every path out of a run — success, approval, error, abort —
 // goes through emit exactly once per event, and a state machine with five
 // hand-placed call sites is a state machine with a missing one.
+const RUN_PROGRESS = new Set(['round_start', 'text_delta', 'thinking_delta', 'tool_start', 'tool_result'])
+const STATE_WORDS = { queued: 'Queued', working: 'Working', blocked: 'Needs you', review: 'Review', done: 'Done' }
+
 function reflectTaskState (sessionId, ev) {
   if (!sessionId || !ev) return
   let task
@@ -2052,11 +2303,83 @@ function reflectTaskState (sessionId, ev) {
     task.finishedAt = new Date().toISOString()
   }
   else if (ev.type === 'error') { task.state = 'blocked'; task.lastError = String(ev.message || 'The run stopped.') }
-  else if (task.state === 'blocked' && !['approval_request', 'question_request'].includes(ev.type)) task.state = 'working'
+  // ⚠️ A STOPPED RUN IS NOT STILL WORKING. Stop (or a closed window) ends the
+  // turn with `stopped`, which this ignored — the card sat in Working forever
+  // with nothing running. Half-done work needs a person to decide what next.
+  else if (ev.type === 'stopped') { task.state = 'blocked'; task.lastError = 'Stopped before it finished.' }
+  // Back to Working only on real progress — the agent writing or using a tool
+  // after you answered it. Housekeeping events (stats, usage, the title) used to
+  // count too, so a stopped or failed run bounced straight back to Working.
+  else if (task.state === 'blocked' && RUN_PROGRESS.has(ev.type)) task.state = 'working'
   else return
   if (task.state === was) return
   if (task.state === 'working') task.lastError = null
+  // The run's own record: how it is going, and when it stopped.
+  const run = task.runs[task.runs.length - 1]
+  if (run) {
+    run.outcome = task.state === 'review' ? 'finished' : task.state === 'blocked' ? (ev.type === 'error' ? 'error' : ev.type === 'stopped' ? 'stopped' : 'waiting') : 'running'
+    if (task.state === 'review' || ev.type === 'error' || ev.type === 'stopped') run.endedAt = new Date().toISOString()
+    if (ev.type === 'error') run.note = task.lastError
+  }
+  taskActivity(task, ev.type === 'error'
+    ? `The run stopped: ${task.lastError}`
+    : ev.type === 'stopped' ? 'The run was stopped before it finished'
+    : ev.type === 'question_request' ? 'The agent asked you a question'
+      : ev.type === 'approval_request' ? 'The agent is waiting for your approval'
+        : `Moved to ${STATE_WORDS[task.state]}`, 'run')
   try { saveTask(task) } catch { /* a board that cannot save must not kill the run */ }
+}
+
+// ⚠️ DEPENDENCIES ARE A GATE, NOT A SUGGESTION. A card that waits on others
+// cannot start until every one of them is Done — the same rule a person would
+// follow reading the board, enforced so a click cannot skip it.
+function unmetDeps (task, all = listTasks()) {
+  return task.blockedBy.map(id => all.find(t => t.id === id)).filter(t => t && t.state !== 'done')
+}
+/** Would `task` waiting on `ids` make a loop (A waits on B waits on A)? */
+function depCycle (taskId, ids, all) {
+  const byId = new Map(all.map(t => [t.id, t]))
+  const seen = new Set()
+  const walk = id => {
+    if (id === taskId) return true
+    if (seen.has(id)) return false
+    seen.add(id)
+    return (byId.get(id)?.blockedBy || []).some(walk)
+  }
+  return ids.some(walk)
+}
+function cleanDeps (task, ids, all) {
+  if (!Array.isArray(ids)) return { error: 'blockedBy must be a list of task ids.' }
+  const list = [...new Set(ids.map(String))].filter(id => id !== task.id)
+  const missing = list.filter(id => !all.some(t => t.id === id))
+  if (missing.length) return { error: `No such task: ${missing.join(', ')}` }
+  if (depCycle(task.id, list, all)) return { error: 'That would make the tasks wait on each other forever.' }
+  return { list }
+}
+/** A card reached Done: say so on every card that was waiting on it. */
+function announceDone (task, all = listTasks()) {
+  for (const t of all) {
+    if (!t.blockedBy.includes(task.id) || t.state !== 'queued') continue
+    const left = unmetDeps(t, all).filter(d => d.id !== task.id)
+    taskActivity(t, left.length ? `“${task.title}” is done — still waiting on ${left.length} more` : `“${task.title}” is done — this task is ready to start`, 'run')
+    saveTask(t)
+  }
+}
+
+function cleanProps (b, task) {
+  if (b.priority !== undefined) {
+    if (!TASK_PRIORITIES.includes(b.priority)) return `Unknown priority: ${b.priority}`
+    task.priority = b.priority
+  }
+  if (b.labels !== undefined) {
+    if (!Array.isArray(b.labels)) return 'labels must be a list.'
+    task.labels = [...new Set(b.labels.map(l => String(l).trim()).filter(Boolean))].slice(0, 12)
+  }
+  if (b.due !== undefined) {
+    if (b.due !== null && Number.isNaN(Date.parse(b.due))) return 'due must be a date.'
+    task.due = b.due || null
+  }
+  return null
 }
 
 app.get('/api/tasks', (req, res) => res.json(listTasks()))
@@ -2065,7 +2388,7 @@ app.post('/api/tasks', (req, res) => {
   const b = req.body || {}
   const title = String(b.title || '').trim()
   if (!title) return res.status(400).json({ error: 'A task needs a title.' })
-  const task = saveTask({
+  const task = {
     id: TASK_ID(),
     title,
     detail: String(b.detail || ''),
@@ -2082,16 +2405,26 @@ app.post('/api/tasks', (req, res) => {
     createdAt: new Date().toISOString(),
     startedAt: null,
     finishedAt: null,
-    lastError: null
-  })
-  res.json(task)
+    lastError: null,
+    priority: 'none', labels: [], due: null, blockedBy: [], comments: [], activity: [], runs: []
+  }
+  const bad = cleanProps(b, task)
+  if (bad) return res.status(400).json({ error: bad })
+  if (b.blockedBy !== undefined) {
+    const d = cleanDeps(task, b.blockedBy, listTasks())
+    if (d.error) return res.status(400).json({ error: d.error })
+    task.blockedBy = d.list
+  }
+  taskActivity(task, b.by === 'agent' ? 'Created by an agent' : 'Created', b.by === 'agent' ? 'agent' : 'you')
+  res.json(saveTask(task))
 })
 
 app.patch('/api/tasks/:id', (req, res) => {
   const task = loadTask(req.params.id)
   if (!task) return res.status(404).json({ error: 'No such task.' })
   const b = req.body || {}
-  if (b.state !== undefined) {
+  const by = b.byUser ? 'you' : b.by === 'agent' ? 'agent' : 'you'
+  if (b.state !== undefined && b.state !== task.state) {
     if (!TASK_STATES.includes(b.state)) return res.status(400).json({ error: `Unknown state: ${b.state}` })
     // Dragging cannot fake progress. A person may park a card back in Queued or
     // accept it into Done; the run owns everything between.
@@ -2100,27 +2433,212 @@ app.patch('/api/tasks/:id', (req, res) => {
     }
     task.state = b.state
     if (b.state === 'done') task.finishedAt = new Date().toISOString()
+    taskActivity(task, `Moved to ${STATE_WORDS[b.state]}`, by)
+  }
+  const before = { title: task.title, detail: task.detail, priority: task.priority, labels: task.labels.join(', '), due: task.due }
+  const bad = cleanProps(b, task)
+  if (bad) return res.status(400).json({ error: bad })
+  if (b.blockedBy !== undefined) {
+    const all = listTasks()
+    const d = cleanDeps(task, b.blockedBy, all)
+    if (d.error) return res.status(400).json({ error: d.error })
+    const added = d.list.filter(id => !task.blockedBy.includes(id))
+    const removed = task.blockedBy.filter(id => !d.list.includes(id))
+    const name = id => `“${all.find(t => t.id === id)?.title || id}”`
+    if (added.length) taskActivity(task, `Now waits on ${added.map(name).join(', ')}`, by)
+    if (removed.length) taskActivity(task, `No longer waits on ${removed.map(name).join(', ')}`, by)
+    task.blockedBy = d.list
   }
   for (const k of ['title', 'detail', 'agentId', 'model', 'provider', 'cwd', 'projectId', 'order', 'sessionId']) {
     if (b[k] !== undefined) task[k] = b[k]
   }
-  res.json(saveTask(task))
+  if (task.title !== before.title) taskActivity(task, `Renamed from “${before.title}”`, by)
+  if (task.detail !== before.detail) taskActivity(task, 'Edited the description', by)
+  if (task.priority !== before.priority) taskActivity(task, task.priority === 'none' ? 'Cleared the priority' : `Priority set to ${task.priority}`, by)
+  if (task.labels.join(', ') !== before.labels) taskActivity(task, task.labels.length ? `Labels: ${task.labels.join(', ')}` : 'Removed the labels', by)
+  if (task.due !== before.due) taskActivity(task, task.due ? `Due ${task.due.slice(0, 10)}` : 'Removed the due date', by)
+  const saved = saveTask(task)
+  if (b.state === 'done') announceDone(task)
+  res.json(saved)
 })
 
-app.delete('/api/tasks/:id', (req, res) => { deleteTask(req.params.id); res.json({ ok: true }) })
+app.delete('/api/tasks/:id', (req, res) => {
+  // A deleted card cannot hold anything up: take it off every waiting list.
+  for (const t of listTasks()) {
+    if (!t.blockedBy.includes(req.params.id)) continue
+    t.blockedBy = t.blockedBy.filter(id => id !== req.params.id)
+    saveTask(t)
+  }
+  deleteTask(req.params.id)
+  res.json({ ok: true })
+})
+
+app.post('/api/tasks/:id/comments', (req, res) => {
+  const task = loadTask(req.params.id)
+  if (!task) return res.status(404).json({ error: 'No such task.' })
+  const text = String(req.body?.text || '').trim()
+  if (!text) return res.status(400).json({ error: 'A comment needs some text.' })
+  const c = taskComment(task, text, req.body?.author === 'agent' ? 'agent' : 'you')
+  saveTask(task)
+  res.json(c)
+})
+
+/**
+ * Everything that happened to a card, in time order, in one list: comments,
+ * activity, and each run with the tools it used (its worker log). The log is
+ * read from the run's own transcript, not copied — the chat and the card
+ * cannot disagree about what the agent did.
+ */
+app.get('/api/tasks/:id/feed', (req, res) => {
+  const task = loadTask(req.params.id)
+  if (!task) return res.status(404).json({ error: 'No such task.' })
+  const session = task.sessionId ? loadSession(task.sessionId) : null
+  const msgs = session?.messages || []
+  const items = []
+  for (const c of task.comments) items.push({ kind: 'comment', at: c.at, id: c.id, author: c.author, text: c.text })
+  for (const a of task.activity) items.push({ kind: 'activity', at: a.at, by: a.by, text: a.text })
+  task.runs.forEach((r, i) => {
+    const to = task.runs[i + 1]?.fromIndex ?? msgs.length
+    const log = []
+    let reply = ''
+    for (const m of msgs.slice(r.fromIndex || 0, to)) {
+      if (m.role !== 'assistant') continue
+      for (const p of m.parts || []) {
+        if (p.type === 'tool') log.push({ tool: p.name, args: summarizeArgs(p.args), result: String(p.result ?? '').slice(0, 400), error: Boolean(p.error) })
+        if (p.type === 'text' && p.text) reply = p.text
+      }
+    }
+    items.push({ kind: 'run', at: r.startedAt, id: r.id, n: i + 1, sessionId: r.sessionId, endedAt: r.endedAt || null, outcome: r.outcome, note: r.note || null, model: r.model || null, log, reply: reply.slice(0, 1200) })
+  })
+  items.sort((a, b) => (a.at || '').localeCompare(b.at || ''))
+  const all = listTasks()
+  const link = id => { const t = all.find(x => x.id === id); return t ? { id: t.id, title: t.title, state: t.state } : { id, title: 'Deleted task', state: null } }
+  res.json({
+    task,
+    items,
+    blockedBy: task.blockedBy.map(link),
+    blocks: all.filter(t => t.blockedBy.includes(task.id)).map(t => link(t.id)),
+    waitingOn: unmetDeps(task, all).map(t => t.id)
+  })
+})
+
+function summarizeArgs (args) {
+  if (!args || typeof args !== 'object') return ''
+  const v = args.command || args.path || args.file_path || args.url || args.query || args.pattern || Object.values(args).find(x => typeof x === 'string') || ''
+  return String(v).slice(0, 160)
+}
+
+/**
+ * The task_board tool (providers.js BOARD_TOOL), run against the same store the
+ * board reads. Returns text for the model. Never throws: a bad call is an
+ * answer the agent can correct, not a dead turn.
+ */
+function boardTool (args, session) {
+  try {
+    const all = listTasks()
+    const own = session?.taskId || all.find(t => t.sessionId === session?.id)?.id || null
+    const id = args.id || own
+    const line = t => `${t.id} · ${STATE_WORDS[t.state]}${t.priority !== 'none' ? ` · ${t.priority}` : ''} · ${t.title}${t.blockedBy.length ? ` · waits on ${t.blockedBy.join(', ')}` : ''}${t.id === own ? ' · (this chat\'s task)' : ''}`
+    switch (args.action) {
+      case 'list':
+        return all.length ? all.map(line).join('\n') : 'The board is empty.'
+      case 'show': {
+        const t = id && loadTask(id)
+        if (!t) return id ? `No task ${id}.` : 'This chat is not attached to a task; pass an id.'
+        const comments = t.comments.slice(-15).map(c => `- ${c.author === 'agent' ? 'Agent' : 'User'}: ${c.text}`).join('\n')
+        return `${line(t)}\n\n${t.detail || '(no description)'}${t.labels.length ? `\n\nLabels: ${t.labels.join(', ')}` : ''}${t.due ? `\nDue: ${t.due}` : ''}${comments ? `\n\nComments:\n${comments}` : ''}`
+      }
+      case 'create': {
+        const title = String(args.title || '').trim()
+        if (!title) return 'create needs a title.'
+        const parent = own ? loadTask(own) : null
+        const task = {
+          id: TASK_ID(), title, detail: String(args.detail || ''),
+          // A subtask inherits who and where from the task that made it.
+          agentId: parent?.agentId || null, model: parent?.model || null, provider: parent?.provider || null,
+          cwd: parent?.cwd || session?.cwd || null, projectId: parent?.projectId || session?.projectId || null,
+          state: 'queued', sessionId: null, order: Date.now(), createdAt: new Date().toISOString(),
+          startedAt: null, finishedAt: null, lastError: null,
+          priority: 'none', labels: [], due: null, blockedBy: [], comments: [], activity: [], runs: []
+        }
+        const bad = cleanProps({ priority: args.priority, labels: args.labels }, task)
+        if (bad) return bad
+        if (args.blockedBy) {
+          const d = cleanDeps(task, args.blockedBy, all)
+          if (d.error) return d.error
+          task.blockedBy = d.list
+        }
+        taskActivity(task, parent ? `Created by an agent while working on “${parent.title}”` : 'Created by an agent', 'agent')
+        saveTask(task)
+        return `Created ${line(task)}`
+      }
+      case 'comment': {
+        const t = id && loadTask(id)
+        if (!t) return id ? `No task ${id}.` : 'This chat is not attached to a task; pass an id.'
+        const text = String(args.text || '').trim()
+        if (!text) return 'comment needs text.'
+        taskComment(t, text, 'agent')
+        saveTask(t)
+        return `Commented on ${t.id}.`
+      }
+      case 'link': {
+        const t = id && loadTask(id)
+        if (!t) return id ? `No task ${id}.` : 'This chat is not attached to a task; pass an id.'
+        const d = cleanDeps(t, [...t.blockedBy, ...(args.blockedBy || [])], all)
+        if (d.error) return d.error
+        const added = d.list.filter(x => !t.blockedBy.includes(x))
+        t.blockedBy = d.list
+        if (added.length) taskActivity(t, `An agent made it wait on ${added.map(x => `“${all.find(a => a.id === x)?.title || x}”`).join(', ')}`, 'agent')
+        saveTask(t)
+        return `${line(t)}`
+      }
+      default:
+        return 'Unknown action. Use list, show, create, comment or link.'
+    }
+  } catch (e) {
+    return `The board could not do that: ${e.message}`
+  }
+}
+
+/** The comments a run has not seen yet, as the words the agent reads. */
+function unseenComments (task, since) {
+  const fresh = task.comments.filter(c => c.author === 'you' && (!since || c.at > since))
+  return fresh.length ? `Comments on this task since you last worked on it:\n${fresh.map(c => `- ${c.text}`).join('\n')}` : ''
+}
+
 // Starting a task creates the session it will live in, and hands the id back so
 // the client streams the turn exactly as it does for a chat. No second run
 // engine: a task IS a conversation, opened with the goal as its first message.
 app.post('/api/tasks/:id/start', (req, res) => {
   const task = loadTask(req.params.id)
   if (!task) return res.status(404).json({ error: 'No such task.' })
-  if (task.sessionId && loadSession(task.sessionId)) {
-    // Resuming: the conversation already exists, so continue it rather than
-    // starting a second one and orphaning the first.
-    task.state = 'working'
-    task.lastError = null
-    saveTask(task)
-    return res.json({ task, sessionId: task.sessionId, resumed: true })
+  const all = listTasks()
+  const waiting = unmetDeps(task, all)
+  if (waiting.length && task.state === 'queued') {
+    return res.status(409).json({ error: `This task waits on ${waiting.map(t => `“${t.title}”`).join(', ')} — finish ${waiting.length === 1 ? 'that' : 'those'} first.` })
+  }
+  const lastRun = task.runs[task.runs.length - 1]
+  const newRun = (sessionId, fromIndex, model) => {
+    task.runs.push({ id: 'r-' + Math.random().toString(36).slice(2, 10), sessionId, fromIndex, model, startedAt: new Date().toISOString(), endedAt: null, outcome: 'running' })
+    if (task.runs.length > 50) task.runs.splice(0, task.runs.length - 50)
+  }
+  if (task.sessionId) {
+    const existing = loadSession(task.sessionId)
+    if (existing) {
+      // Resuming: the conversation already exists, so continue it rather than
+      // starting a second one and orphaning the first. Anything you commented
+      // since the last run goes in as the next message.
+      const prompt = unseenComments(task, lastRun?.startedAt) || null
+      // Only a new message or a card pulled back out of Queued is work starting;
+      // opening a finished task's conversation must not claim it is running.
+      if (prompt || task.state === 'queued') { task.state = 'working'; task.lastError = null }
+      if (prompt) {
+        newRun(existing.id, existing.messages.length, existing.model)
+        taskActivity(task, `Run ${task.runs.length} started with your new comments`, 'you')
+      } else taskActivity(task, 'Opened the conversation again', 'you')
+      saveTask(task)
+      return res.json({ task, sessionId: task.sessionId, prompt, resumed: true })
+    }
   }
   const config = loadConfig()
   const project = task.projectId ? getProject(task.projectId) : null
@@ -2145,9 +2663,15 @@ app.post('/api/tasks/:id/start', (req, res) => {
   task.state = 'working'
   task.startedAt = task.startedAt || new Date().toISOString()
   task.lastError = null
+  newRun(session.id, 0, session.model)
+  taskActivity(task, `Run ${task.runs.length} started${agent ? ` by ${agent.name}` : session.model ? ` on ${session.model}` : ''}`, 'you')
   saveTask(task)
-  // The opening message: the goal, plus any detail the person wrote.
-  const prompt = task.detail ? `${task.title}\n\n${task.detail}` : task.title
+  // The opening message: the goal, any detail the person wrote, what the tasks
+  // it waited on produced, and any comments.
+  const done = task.blockedBy.map(id => all.find(t => t.id === id)).filter(Boolean)
+  const upstream = done.length ? `This task follows: ${done.map(t => `“${t.title}”`).join(', ')} (done).` : ''
+  const notes = unseenComments(task, null)
+  const prompt = [task.detail ? `${task.title}\n\n${task.detail}` : task.title, upstream, notes].filter(Boolean).join('\n\n')
   res.json({ task, sessionId: session.id, prompt, resumed: false })
 })
 
@@ -2373,6 +2897,7 @@ app.post('/api/loops/:id/start', (req, res) => {
   // with it — carrying it forward would make pass one read as a retry.
   loop.pass = 1
   loop.lastGoalFail = null
+  loop.blockedReason = null
   loop.goalState = null
   loop.goalSessionId = null
   res.json(saveLoop(loop))
@@ -2429,6 +2954,8 @@ app.post('/api/graphs', (req, res) => {
   if (!nodes.length) return res.status(400).json({ error: 'A graph needs at least one step.' })
   const { error } = planLayers(nodes)
   if (error) return res.status(400).json({ error })
+  const bad = checkNodes(nodes)
+  if (bad) return res.status(400).json({ error: bad })
   res.json(saveGraph({
     id: GRAPH_ID(),
     title,
@@ -2440,6 +2967,8 @@ app.post('/api/graphs', (req, res) => {
     // shell commands at once with nobody watching. It is a real capability and
     // it is a deliberate choice, never a default.
     autoApprove: b.autoApprove === true,
+    // Loop until dry, capped — see MAX_ROUNDS in graph-rules.js for why.
+    repeat: normalizeRepeat(b.repeat),
     nodes,
     run: null,
     createdAt: new Date().toISOString()
@@ -2457,12 +2986,15 @@ app.patch('/api/graphs/:id', (req, res) => {
   if (b.projectId !== undefined) g.projectId = b.projectId || null
   if (b.concurrency !== undefined) g.concurrency = Number(b.concurrency) || DEFAULT_CONCURRENCY
   if (b.autoApprove !== undefined) g.autoApprove = b.autoApprove === true
+  if (b.repeat !== undefined) g.repeat = normalizeRepeat(b.repeat)
   if (Array.isArray(b.nodes)) {
     const byId = new Map(g.nodes.map(n => [n.id, n]))
     const nodes = b.nodes.map(n => normalizeNode(n, byId.get(n.id))).filter(n => n.title)
     if (!nodes.length) return res.status(400).json({ error: 'A graph needs at least one step.' })
     const { error } = planLayers(nodes)
     if (error) return res.status(400).json({ error })
+    const bad = checkNodes(nodes)
+    if (bad) return res.status(400).json({ error: bad })
     g.nodes = nodes
   }
   res.json(saveGraph(g))
@@ -2601,8 +3133,9 @@ app.post('/api/loops/:id/advance', async (req, res) => {
       if (!hasGoalCheck(loop)) return finish('done')
 
       if (loop.goalState === 'checking') {
-        const { pass, reason } = readVerdict(lastAssistantText(loop.goalSessionId))
+        const { pass, reason, blocked } = readVerdict(lastAssistantText(loop.goalSessionId))
         if (pass) { loop.lastGoalFail = null; return finish('done') }
+        if (blocked) { loop.lastGoalFail = reason; loop.blockedReason = reason; return finish('failed') }
         if (!startAnotherPass(reason)) return finish('failed')
         loop = saveLoop(loop)
         continue
@@ -2682,7 +3215,15 @@ app.post('/api/loops/:id/advance', async (req, res) => {
     }
 
     if (step.state === 'checking') {
-      const { pass, reason } = readVerdict(lastAssistantText(step.checkSessionId))
+      const { pass, reason, blocked } = readVerdict(lastAssistantText(step.checkSessionId))
+      if (blocked) {
+        step.lastFail = reason
+        step.state = 'failed'
+        step.blocked = true
+        step.finishedAt = new Date().toISOString()
+        loop.blockedReason = reason
+        return finish('failed')
+      }
       if (pass) {
         step.state = 'passed'
         step.lastFail = null
@@ -2750,6 +3291,11 @@ app.post('/api/sessions', (req, res) => {
     cwd: req.body.cwd || (project && project.cwd) || config.settings.defaultCwd || os.homedir(),
     useTools: req.body.useTools !== undefined ? req.body.useTools !== false : (agent ? agent.useTools !== false : true),
     computerControl: req.body.computerControl !== undefined ? Boolean(req.body.computerControl) : Boolean(agent && agent.computerControl),
+    // ⚠️ MCP TOOLS ARE A PER-REQUEST COST, NOT A FREE CAPABILITY. One enabled
+    // Linear server is 69 tool schemas — 16.6k tokens — sent on EVERY model
+    // call of EVERY chat, coding or not. A chat can now opt out; the harness
+    // benchmark (scripts/bench-harness.mjs) measures both ways.
+    ...(req.body.mcp === false ? { mcp: false } : {}),
     createdAt: new Date().toISOString(),
     messages: []
   }
@@ -2796,7 +3342,7 @@ app.patch('/api/sessions/:id', (req, res) => {
   // every conversation (the Settings checkbox) or bound to an agent — so a skill
   // you want occasionally had to live in every chat's system prompt. This is the
   // third source: skills the user added to THIS chat, and only this chat.
-  for (const k of ['title', 'model', 'provider', 'cwd', 'useTools', 'computerControl', 'agentId', 'projectId', 'pinned', 'archived', 'planMode', 'skillIds', 'effort']) {
+  for (const k of ['title', 'model', 'provider', 'cwd', 'useTools', 'computerControl', 'agentId', 'projectId', 'pinned', 'archived', 'planMode', 'skillIds', 'effort', 'groupFollowUp', 'mcp']) {
     if (k in req.body) s[k] = req.body[k]
   }
   if ('title' in req.body) s.autoTitle = false // manual rename pins the title
@@ -2807,6 +3353,40 @@ app.patch('/api/sessions/:id', (req, res) => {
 app.delete('/api/sessions/:id', (req, res) => {
   deleteSession(req.params.id)
   res.json({ ok: true })
+})
+
+// ---------- checkpoints (see server/checkpoints.js) ----------
+app.get('/api/sessions/:id/checkpoint/diff', async (req, res) => {
+  const s = loadSession(req.params.id)
+  if (!s) return res.status(404).json({ error: 'not found' })
+  const { from, to, file } = req.query
+  if (!from || !to || !file) return res.status(400).json({ error: 'from, to and file are required' })
+  try { res.json({ diff: await ckFileDiff(RADIANT_DIR, s.cwd, String(from), String(to), String(file)) }) } catch (e) { res.status(500).json({ error: e.message }) }
+})
+// ⚠️ UNDO IS ITSELF UNDOABLE. The current state is snapshotted before the
+// restore, and the note written into the chat carries that sha, so "undo
+// the undo" is one more restore.
+app.post('/api/sessions/:id/checkpoint/restore', async (req, res) => {
+  const s = loadSession(req.params.id)
+  if (!s) return res.status(404).json({ error: 'not found' })
+  if (activeTurns.has(s.id)) return res.status(409).json({ error: 'a turn is running — stop it first' })
+  const sha = String(req.body?.sha || '')
+  if (!/^[0-9a-f]{7,40}$/.test(sha)) return res.status(400).json({ error: 'bad sha' })
+  try {
+    const r = await ckRestore(RADIANT_DIR, s.cwd, sha)
+    const names = r.touched.map(t => t.file)
+    const text = `Files restored to the snapshot ${sha.slice(0, 7)}${names.length ? ` — ${names.length} file${names.length === 1 ? '' : 's'} changed: ${names.slice(0, 8).join(', ')}${names.length > 8 ? '…' : ''}` : ' (nothing differed)'}.`
+    s.messages.push({ role: 'assistant', model: 'radiant', parts: [{ type: 'notice', text }], restore: { to: sha, safety: r.safety, touched: r.touched.slice(0, 200) } })
+    saveSession(s)
+    res.json({ ok: true, touched: r.touched, safety: r.safety, session: s })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ---------- Changes panel: status / diff / commit / undo (server/git-changes.js) ----------
+registerGitRoutes(app, { loadSession, activeTurns, dataDir: RADIANT_DIR })
+registerWhiteboardRoutes(app, {
+  dataDir: RADIANT_DIR, loadConfig, credFor: graphCreds, loadSession, activeTurns,
+  listTasks, loadTask, saveTask, newTaskId: TASK_ID, taskActivity, port: () => boundPort
 })
 
 // rewind: drop all messages from `index` onward (branch the conversation)
@@ -2821,6 +3401,155 @@ app.post('/api/sessions/:id/truncate', (req, res) => {
   res.json(s)
 })
 
+// A turn that THROWS must leave its reason in the transcript, not only in a
+// banner. Notices and halts were made to survive the stream closing (see the
+// emit wrapper in providers.js), but a top-level throw — a local model
+// erroring, its chat template breaking on tool results, the context
+// overflowing — became a transient `error` event that the client showed as a
+// banner and never wrote into the assistant message. On the next reload the
+// chat showed an empty bubble with no explanation. That IS the "chats die
+// mid-turn with no warning" class Tony keeps hitting on local models. Persist
+// the reason as a halt (the shape the client already renders prominently, with
+// a Continue button) BEFORE the finally saves the session, then emit it live.
+// The banner still fires too, for immediate feedback.
+function recordTurnFailure (session, emit, message) {
+  let assistant = session.messages[session.messages.length - 1]
+  if (!assistant || assistant.role !== 'assistant') {
+    assistant = { role: 'assistant', parts: [] }
+    session.messages.push(assistant)
+  }
+  if (!Array.isArray(assistant.parts)) assistant.parts = []
+  assistant.parts.push({ type: 'halt', reason: 'error', text: message })
+  emit({ type: 'halt', reason: 'error', text: message })
+  emit({ type: 'error', message })
+}
+
+// ⚠️ BACKGROUND WORK MUST NOT COST FLAGSHIP PRICES, AND MUST NOT BE INVISIBLE.
+// Every turn quietly fires three or four MORE model calls — name the chat,
+// extract durable facts, draft a skill proposal, summarize for compaction —
+// and each one ran on the CHAT'S model with an emit that collected only
+// text_delta. So grok-4.6 was being paid top rates to write a one-line note to
+// itself, and none of it reached the session's token count: spend that was
+// both needlessly expensive AND unmeasurable. Tony: "that will kill this
+// product if its burning tokens for no reason."
+//
+// These are small summarisation jobs. A cheap model does them just as well, so
+// one is chosen from the models the chat's OWN provider already offers — the
+// key is known to work and no second account is needed. The pick is
+// data-driven rather than a hardcoded id, because a wrong id would silently
+// stop titles and memory from working at all.
+/** Failed tool calls and the call that followed each — the shape a lesson has. */
+function troubleLog (parts) {
+  const tools = parts.filter(p => p.type === 'tool')
+  const lines = []
+  tools.forEach((p, i) => {
+    const r = String(p.result ?? '')
+    if (!(p.denied || /\b(error|failed|not found|no such|cannot|exit code [1-9]|ENOENT|EACCES|Traceback)\b/i.test(r.slice(0, 400)))) return
+    const head = t => `${t.name}(${String(t.args?.command || t.args?.path || t.args?.url || '').slice(0, 120)}) → ${String(t.result ?? '').replace(/\s+/g, ' ').slice(0, 160)}`
+    lines.push('FAILED ' + head(p))
+    if (tools[i + 1]) lines.push('  then ' + head(tools[i + 1]))
+    if (lines.length >= 8) return
+  })
+  return lines.slice(0, 8).join('\n')
+}
+
+const UTILITY_HINTS = [/haiku/i, /flash[-_ ]?lite/i, /\bnano\b/i, /\bmini\b/i, /flash/i, /\blite\b/i, /\bsmall\b/i, /\b[0-4](?:\.\d)?b\b/i]
+// ⚠️ NAMES ARE NOT PRICES. The hints above found nothing on xAI (no model is
+// called mini) and on OpenRouter would have taken the first "haiku" in the
+// catalogue — Claude 3 Haiku, from 2024. Per provider, the models that ARE
+// the cheap fast lane, checked against the price lists on 2026-09-18 and
+// listed cheapest-first; the first one the account can see wins.
+//   xAI: 4.20 non-reasoning and 4.3 are $1.25/$2.50 per M against 4.6's
+//   $2/$6, and non-reasoning skips the thinking step, so it is faster too.
+//   OpenRouter: gpt-5-mini $0.25/$2, gemini-3.5-flash-lite $0.15/$1.25,
+//   haiku 4.5 $1/$5. Fine for an easy message; a tenth of Opus's $5/$25.
+const UTILITY_PREFERRED = {
+  xai: [/^grok-4\.20-.*non-reasoning$/i, /^grok-4\.3$/i],
+  openrouter: [/^openai\/gpt-5-mini$/i, /^google\/gemini-3\.5-flash-lite$/i, /^anthropic\/claude-haiku-4\.5$/i, /^google\/gemini-3\.[5-9]-flash$/i]
+}
+const utilityCache = new Map()   // providerId -> { at, model }
+
+async function pickUtilityModel (provider, sessionModel) {
+  // An explicit choice always wins; Settings → Models shows what is in use.
+  const set = config.settings.utilityModel
+  if (set && set.model) return { provider: config.providers.find(p => p.id === set.provider) || provider, model: set.model }
+  const hit = utilityCache.get(provider.id)
+  if (hit && Date.now() - hit.at < 600_000) return { provider, model: hit.model || sessionModel }
+  let chosen = null
+  try {
+    const hasOAuth = Boolean(config.oauth[provider.id])
+    const accessToken = hasOAuth ? await validAccessToken(provider.id, config, saveConfig).catch(() => null) : null
+    const models = await listModels(provider, config.keys[provider.id], accessToken, hasOAuth ? config.oauth[provider.id]?.accountId : null)
+    const ids = (models || []).map(m => m.id)
+    for (const rx of (UTILITY_PREFERRED[provider.id] || [])) { const m = ids.find(id => rx.test(id)); if (m) { chosen = m; break } }
+    if (!chosen) for (const rx of UTILITY_HINTS) { const m = ids.find(id => rx.test(id)); if (m) { chosen = m; break } }
+  } catch {}
+  utilityCache.set(provider.id, { at: Date.now(), model: chosen })
+  return { provider, model: chosen || sessionModel }
+}
+
+/**
+ * One small model call for Radiant's own housekeeping. Returns the text, never
+ * throws, and ADDS ITS TOKENS to the session so the counter tells the truth
+ * about what the chat cost — under their own heading, because they are not
+ * what the user asked for.
+ */
+async function utilityTurn ({ provider, apiKey, session, tmp, signal }) {
+  const { provider: up, model } = await pickUtilityModel(provider, session.model)
+  const hasOAuth = Boolean(config.oauth[up.id])
+  let out = ''
+  const count = ev => {
+    if (ev.type === 'usage') {
+      const st = session.stats || (session.stats = { turns: 0, inTokens: 0, outTokens: 0, llmMs: 0, toolMs: 0 })
+      st.bgIn = (st.bgIn || 0) + (ev.input || 0)
+      st.bgOut = (st.bgOut || 0) + (ev.output || 0)
+      st.bgCalls = (st.bgCalls || 0) + (ev.input ? 1 : 0)
+    }
+    if (ev.type === 'text_delta') out += ev.text
+  }
+  const run = async m => runTurn({
+    provider: up, model: m, apiKey: config.keys[up.id] || apiKey,
+    getAccessToken: hasOAuth ? () => validAccessToken(up.id, config, saveConfig) : null,
+    getAccountId: hasOAuth ? () => config.oauth[up.id]?.accountId || null : null,
+    session: tmp, useTools: false, computerControl: false, persona: '', skills: [],
+    emit: count, requestApproval: null, signal
+  })
+  try { await run(model) } catch {
+    // ⚠️ A CHEAP MODEL THAT IS NOT ON THIS ACCOUNT MUST NOT KILL THE FEATURE.
+    // Falling back once keeps titles and memory working rather than quietly
+    // disappearing, which is how a cost optimisation becomes a bug report.
+    if (model !== session.model) { out = ''; try { await run(session.model) } catch {} }
+  }
+  return out
+}
+
+// ⚠️ AND AN ABORTED TURN IS THE SAME CLASS OF SILENCE. recordTurnFailure above
+// only runs when the turn THREW; every `emit` of a 'stopped' event is dropped
+// on the floor because the emit wrapper in providers.js persists only notices
+// and halts. So a turn killed by the connection going away — the window
+// closed, the app quit, the network blinked, the user pressed Stop — saved an
+// assistant message with ZERO parts, and the chat showed an empty reply with
+// no explanation. That is the same thing Tony keeps reporting, arriving by a
+// different route: session e0b6fae9 had three of them (messages 5, 7 and 31),
+// none carrying a word about what happened.
+//
+// A dropped connection and a deliberate Stop are different sentences, so the
+// stop route marks which one it was. Nothing is emitted here — for a drop the
+// response is already gone — it is written into the transcript, which is the
+// only place that survives.
+function recordTurnStopped (session, { byUser }) {
+  // The board hears about it too — a task whose run was stopped or dropped is
+  // not still Working. (Nothing else is emitted on this path; see above.)
+  reflectTaskState(session.id, { type: 'stopped' })
+  const assistant = session.messages[session.messages.length - 1]
+  if (!assistant || assistant.role !== 'assistant') return
+  if (!Array.isArray(assistant.parts)) assistant.parts = []
+  if (assistant.parts.some(p => p.type === 'halt' || (p.type === 'notice' && p.text === 'Stopped.'))) return
+  assistant.parts.push(byUser
+    ? { type: 'notice', text: 'Stopped.' }
+    : { type: 'halt', reason: 'dropped', text: 'The connection to this turn dropped before it finished — the window was closed, the app quit, or the network went away. Anything the agent had already done is saved above. Press Continue to carry on from here.' })
+}
+
 // ---------- chat (SSE) ----------
 app.post('/api/chat', async (req, res) => {
   config = loadConfig() // see the latest keys/oauth before the turn
@@ -2830,10 +3559,25 @@ app.post('/api/chat', async (req, res) => {
   // instead, silently, which is why Tony could not tell whether anything had
   // happened. skillIds here is per-turn; session.skillIds still exists for a
   // skill deliberately pinned to a conversation.
-  const { sessionId, content, skillIds: turnSkillIds } = req.body
+  const { sessionId, content, skillIds: turnSkillIds, messageId: rawMessageId } = req.body
   const session = loadSession(sessionId)
   if (!session) return res.status(404).json({ error: 'session not found' })
+  // ⚠️ ONE MESSAGE, ONE REPLY. The client names each message it sends, and a
+  // name already in this chat — saved, or the one running right now — is the
+  // same message arriving twice: a retried request, a voice delegation handed
+  // over again. Answering it would run the whole turn a second time (the same
+  // edits, the same commands). Idea from unreal-agent's inbox (MIT).
+  const messageId = typeof rawMessageId === 'string' && /^[\w:.-]{1,100}$/.test(rawMessageId) ? rawMessageId : null
+  if (messageId && (activeTurns.get(sessionId)?.messageId === messageId || session.messages.some(m => m.role === 'user' && m.id === messageId))) {
+    return res.status(409).json({ error: 'That message was already received.', duplicate: true })
+  }
   if (activeTurns.has(sessionId)) return res.status(409).json({ error: 'a turn is already running' })
+  // ⚠️ CLAIM THE CHAT NOW, not after the skill and MCP choices below. Those
+  // wait on the network, and a second send in that gap (phone and Mac on one
+  // chat, or a retried request) also passed the check above — two turns ran on
+  // two copies of the chat and the last save erased the other's whole turn.
+  const controller = new AbortController()
+  activeTurns.set(sessionId, { controller, messageId })
 
   // agent (persona + its skills) plus globally-enabled skills
   const agent = session.agentId ? agentsStore.get(session.agentId) : null
@@ -2850,16 +3594,15 @@ app.post('/api/chat', async (req, res) => {
     const emit = ev => { reflectTaskState(sessionId, ev); res.write(`data: ${JSON.stringify(ev)}\n\n`) }
     const text = typeof content === 'string' ? content : (content.text || '')
     const attachments = (typeof content === 'object' && content.attachments) || []
-    session.messages.push({ role: 'user', text, attachments })
+    session.messages.push({ role: 'user', text, attachments, ...(messageId ? { id: messageId } : {}) })
     if (session.messages.length === 1 && session.autoTitle !== false) {
       session.title = text.length > 48 ? text.slice(0, 48) + '…' : (text || `${attachments.length} file(s)`)
       session.autoTitle = true
       emit({ type: 'title', title: session.title })
     }
     saveTurnSession(session)
-    const controller = new AbortController()
-    activeTurns.set(sessionId, { controller })
     res.on('close', () => { if (!res.writableEnded) controller.abort() })
+    const stopHeartbeat = startHeartbeat(res)
     const assistant = { role: 'assistant', parts: [] }
     if (agent.id) assistant.agentId = agent.id
     session.messages.push(assistant)
@@ -2868,8 +3611,10 @@ app.post('/api/chat', async (req, res) => {
       if (reply) assistant.parts.push({ type: 'text', text: reply })
       emit({ type: 'done' })
     } catch (e) {
-      if (!controller.signal.aborted) emit({ type: 'error', message: e.message })
+      if (!controller.signal.aborted) recordTurnFailure(session, emit, e.message)
     } finally {
+      stopHeartbeat()
+      if (controller.signal.aborted) recordTurnStopped(session, { byUser: Boolean(activeTurns.get(sessionId)?.stoppedByUser) })
       activeTurns.delete(sessionId)
       saveTurnSession(session)
       emit({ type: 'closed' })
@@ -2878,13 +3623,22 @@ app.post('/api/chat', async (req, res) => {
     return
   }
 
+  // Claude Code / Codex chats are relayed like Hermes: their own model, tools and
+  // memory do the work, so none of the provider/skill/MCP setup below applies.
+  if (cliAgents.handles(session)) {
+    return cliAgents.chat(req, res, {
+      session, content, messageId, controller, activeTurns, reflectTaskState, saveTurnSession, startHeartbeat, recordTurnFailure, recordTurnStopped,
+      approvalMode: config.settings.approvalMode || (config.settings.approveCommands === false ? 'off' : 'ask')
+    })
+  }
+
   let provider = config.providers.find(p => p.id === session.provider)
-  if (!provider) return res.status(400).json({ error: 'Pick a model first — no provider set on this session.' })
+  if (!provider) { activeTurns.delete(sessionId); return res.status(400).json({ error: 'Pick a model first — no provider set on this session.' }) }
   // Qwen's OAuth token names the API host to use; honour it over the default.
   if (provider.id === 'qwen' && config.oauth.qwen?.apiBase) provider = { ...provider, baseUrl: config.oauth.qwen.apiBase }
   const apiKey = config.keys[provider.id]
   const hasOAuth = Boolean(config.oauth[provider.id])
-  if (provider.auth === 'key' && !apiKey && !hasOAuth) return res.status(400).json({ error: `No API key or subscription sign-in for ${provider.name}. Add one in Settings.` })
+  if (provider.auth === 'key' && !apiKey && !hasOAuth) { activeTurns.delete(sessionId); return res.status(400).json({ error: `No API key or subscription sign-in for ${provider.name}. Add one in Settings.` }) }
 
   // agent (persona + its skills, resolved above) plus globally-enabled skills
   const allSkills = skillsStore.list()
@@ -2895,16 +3649,66 @@ app.post('/api/chat', async (req, res) => {
     ...(Array.isArray(session.skillIds) ? session.skillIds : []),
     ...(Array.isArray(turnSkillIds) ? turnSkillIds : [])
   ])
-  const mergedSkills = allSkills.filter(s => s.enabled || agentSkillIds.has(s.id) || chatSkillIds.has(s.id))
+  // ⚠️ EVERY DECISION IS KEPT WITH THE REPLY, probabilities and all, so it can
+  // be replayed: change a bar, re-read the transcripts, see which messages
+  // would have gone the other way — no new calls (scripts/replay-decisions.mjs).
+  // AgentRun keeps its Jev answers with each case for the same reason.
+  const decided = {}
+  let mergedSkills = allSkills.filter(s => s.enabled || agentSkillIds.has(s.id) || chatSkillIds.has(s.id))
+  // ⚠️ ALWAYS-ON SKILLS RIDE ONLY WHEN THE MESSAGE NEEDS THEM (decide.js
+  // chooseSkills). Sticky per chat, so the cached system prefix grows and
+  // never churns. Agent skills and slash skills were chosen on purpose and
+  // always go. The model is told what it was not handed, below.
+  let skillsSkipped = []
+  if (config.settings.smartTools !== false && config.keys.openrouter && !session.group) {
+    try {
+      const { chooseSkills, decide } = await import('./decide.js')
+      const text0 = typeof content === 'string' ? content : (content?.text || '')
+      const judged = new Set(mergedSkills.filter(s => s.enabled && !agentSkillIds.has(s.id) && !chatSkillIds.has(s.id)).map(s => s.id))
+      const sticky = new Set(Array.isArray(session.skillsAttached) ? session.skillsAttached : [])
+      const pick = await chooseSkills({ message: text0, history: session.messages, skills: mergedSkills, judged, sticky, decideFn: decide, apiKey: config.keys.openrouter, sessionId })
+      if (pick.decided) {
+        decided.skills = { probs: pick.probs, attached: [...pick.attach], bar: 0.35 }
+        mergedSkills = mergedSkills.filter(s => pick.attach.has(s.id))
+        skillsSkipped = pick.skipped
+        session.skillsAttached = [...new Set([...sticky, ...mergedSkills.filter(s => judged.has(s.id)).map(s => s.id)])]
+        if (skillsSkipped.length) console.log('[skills] left off this turn:', skillsSkipped.map(s => `${s.name} (${Math.round(s.p * 100)}%)`).join(', '))
+      }
+    } catch (e) { console.error('[skills]', e.message) }
+  }
 
   // MCP tools from enabled servers, bridged into the tool set
   let mcpTools = []
   let callMcp = null
-  if ((config.mcpServers || []).some(s => s.enabled)) {
+  let mcpSkipped = []   // servers left off this turn, named to the model below
+  if (session.mcp !== false && (config.mcpServers || []).some(s => s.enabled)) {
     try {
       const mcp = await import('./mcp.js')
       mcpTools = await mcp.mcpToolDefs(config.mcpServers)
       callMcp = (name, args) => mcp.callMcpTool(name, args, config.mcpServers)
+      // ⚠️ ATTACH ONLY WHAT THE MESSAGE NEEDS. One enabled server is 16.6k
+      // tokens of schema on every call of every chat. Jev (server/decide.js)
+      // answers "does this message need Linear?" in ~300 ms for a fraction of
+      // a cent; unreachable or switched off, everything is attached as before.
+      if (config.settings.smartTools !== false && config.keys.openrouter) {
+        const { chooseMcpServers, decide } = await import('./decide.js')
+        const toolsByServer = {}
+        for (const t of mcpTools) {
+          const hit = /^mcp__([^_]+(?:_[^_]+)*)__/.exec(t.name)
+          if (hit) (toolsByServer[hit[1]] ||= []).push(t.name)
+        }
+        const text0 = typeof content === 'string' ? content : (content?.text || '')
+        const pick = await chooseMcpServers({ message: text0, history: session.messages, servers: config.mcpServers, toolsByServer, decideFn: decide, apiKey: config.keys.openrouter, sessionId })
+        if (pick.decided) {
+          decided.mcp = { probs: pick.probs, attached: [...pick.attach], bar: 0.35 }
+          mcpTools = mcpTools.filter(t => { const h = /^mcp__([^_]+(?:_[^_]+)*)__/.exec(t.name); return !h || pick.attach.has(h[1]) })
+          mcpSkipped = pick.skipped
+          const st = session.stats || (session.stats = { turns: 0, inTokens: 0, outTokens: 0, llmMs: 0, toolMs: 0 })
+          st.decisions = (st.decisions || 0) + 1
+          st.decisionCost = (st.decisionCost || 0) + (pick.usage?.cost || 0)
+          if (mcpSkipped.length) console.log('[mcp] left off this turn:', mcpSkipped.map(s => `${s.name} (${Math.round(s.p * 100)}%)`).join(', '))
+        }
+      }
     } catch (e) { console.error('[mcp]', e.message) }
   }
 
@@ -2916,9 +3720,11 @@ app.post('/api/chat', async (req, res) => {
   const emit = ev => { reflectTaskState(sessionId, ev); res.write(`data: ${JSON.stringify(ev)}\n\n`) }
 
   // content is either a string or { text, attachments:[{name,mime,dataB64,kind}] }
-  const text = typeof content === 'string' ? content : (content.text || '')
+  // a chat linked to a whiteboard hears what changed on it (whiteboard-tool.js), once access is on
+  const text = (typeof content === 'string' ? content : (content.text || '')) + beforeChatTurn(sessionId, Boolean(config.settings.whiteboard?.chatAccess))
   const attachments = (typeof content === 'object' && content.attachments) || []
-  session.messages.push({ role: 'user', text, attachments })
+  const spoken = typeof content === 'object' && Boolean(content.voice)
+  session.messages.push({ role: 'user', text, attachments, ...(spoken ? { voice: true } : {}), ...(messageId ? { id: messageId } : {}) })
   if (session.messages.length === 1 && session.autoTitle !== false) {
     // instant placeholder; upgraded to a nicer title after the turn (see below)
     session.title = text.length > 48 ? text.slice(0, 48) + '…' : (text || `${attachments.length} file(s)`)
@@ -2927,35 +3733,95 @@ app.post('/api/chat', async (req, res) => {
   }
   saveTurnSession(session)
 
-  const controller = new AbortController()
-  activeTurns.set(sessionId, { controller })
   // res 'close' fires on client disconnect (req 'close' fires once the body is
   // consumed in modern Node, which would abort the turn immediately)
   res.on('close', () => { if (!res.writableEnded) controller.abort() })
+  const stopHeartbeat = startHeartbeat(res)
 
-  const requestApproval = call => new Promise(resolve => {
+  // ⚠️ THE FAST LANE (server/fastlane.js): a closed list of read-only lookups
+  // answered by a tool in well under a second, no model. Jev classifies the
+  // message; only a confident match takes it. The reply is marked `lane` so
+  // the label says "instant" and the transcript says how to get the model.
+  if (config.settings.fastLane !== false && config.keys.openrouter && !session.group && !session.planMode) {
+    try {
+      const { classifyLookup, runLookup, LANE_NOTE } = await import('./fastlane.js')
+      const { decide } = await import('./decide.js')
+      const hasLinear = mcpTools.some(t => /get_issue$/.test(t.name))
+      const c = await classifyLookup({ message: text, attachments, history: session.messages, hasLinear, decideFn: decide, apiKey: config.keys.openrouter, sessionId, signal: controller.signal })
+      if (c.probs || c.p != null) decided.lane = { choice: c.choice, confidence: c.confidence, probs: c.probs, took: c.lane, bar: 0.85 }
+      if (c.lane !== 'none') {
+        const t0 = Date.now()
+        const body = await runLookup(c.lane, { cwd: session.cwd, message: text, session, provider, callMcp, mcpTools })
+        if (body) {
+          console.log(`[lane] ${c.lane} (${Math.round(c.p * 100)}%) in ${Date.now() - t0} ms`)
+          const assistant = { role: 'assistant', model: session.model, lane: c.lane, decisions: decided, parts: [{ type: 'text', text: body }, { type: 'notice', text: LANE_NOTE }] }
+          if (session.agentId) assistant.agentId = session.agentId
+          session.messages.push(assistant)
+          const st = session.stats || (session.stats = { turns: 0, inTokens: 0, outTokens: 0, llmMs: 0, toolMs: 0 })
+          st.turns += 1; st.decisions = (st.decisions || 0) + 1; st.lane = (st.lane || 0) + 1
+          emit({ type: 'text_delta', text: body })
+          emit({ type: 'notice', text: LANE_NOTE })
+          emit({ type: 'done' })
+          stopHeartbeat()
+          activeTurns.delete(sessionId)
+          saveTurnSession(session)
+          emit({ type: 'closed' })
+          res.end()
+          return
+        }
+      }
+    } catch (e) { console.error('[lane]', e.message) }
+  }
+
+  const requestApproval = call => new Promise(async resolve => {
     // approval mode: 'ask' = confirm every command, 'auto' = only risky ones, 'off' = never
     const mode = config.settings.approvalMode || (config.settings.approveCommands === false ? 'off' : 'ask')
     if (mode === 'off') return resolve(true)
     // in Auto mode, run low-risk shell commands silently (a quick notice); still ask
     // for risky commands and always for MCP / desktop control.
+    let reason = null
     if (mode === 'auto' && call.name === 'run_command' && commandRisk(call.args?.command) === 'low') {
-      emit({ type: 'notice', text: `Ran: ${call.args.command}` })
-      return resolve(true)
+      // ⚠️ THE RULES SAY LOW; JEV GETS A SECOND LOOK (decide.js assessCommand).
+      // It can only turn a silent run into a question, never the reverse.
+      if (config.settings.smartTools !== false && config.keys.openrouter) {
+        try {
+          const { assessCommand, RISK_BAR, decide } = await import('./decide.js')
+          const v = await assessCommand({ command: call.args.command, cwd: session.cwd, userText: text, decideFn: decide, apiKey: config.keys.openrouter, sessionId, signal: controller.signal })
+          if (v.decided && v.risk >= RISK_BAR) { reason = v.reasons.join(', '); console.log(`[auto] asking instead of running: ${call.args.command} — ${reason}`) }
+        } catch {}
+      }
+      if (!reason) {
+        emit({ type: 'notice', text: `Ran: ${call.args.command}` })
+        return resolve(true)
+      }
     }
+    // The client that would answer this is already gone. Waiting out the full
+    // 10 minutes here kept activeTurns occupied that whole time, so a dropped
+    // connection left the session showing "a turn is already running" for up to
+    // 10 minutes even after recordTurnStopped had already offered Continue.
+    if (controller.signal.aborted) return resolve(false)
     pendingApprovals.set(call.id, resolve)
-    emit({ type: 'approval_request', id: call.id, name: call.name, args: call.args })
-    setTimeout(() => {
+    emit({ type: 'approval_request', id: call.id, name: call.name, args: call.args, ...(reason ? { reason } : {}) })
+    const timer = setTimeout(() => {
       if (pendingApprovals.delete(call.id)) resolve(false)
     }, 10 * 60 * 1000)
+    controller.signal.addEventListener('abort', () => {
+      clearTimeout(timer)
+      if (pendingApprovals.delete(call.id)) resolve(false)
+    }, { once: true })
   })
 
   // pause the turn and ask the user a multiple-choice question (ask_user tool)
   const requestUserChoice = (question, options) => new Promise(resolve => {
+    if (controller.signal.aborted) return resolve('(no answer — the connection dropped)')
     const id = crypto.randomUUID()
     pendingQuestions.set(id, resolve)
     emit({ type: 'question_request', id, question, options: Array.isArray(options) ? options : [] })
-    setTimeout(() => { if (pendingQuestions.delete(id)) resolve('(no answer — the user did not respond in time)') }, 10 * 60 * 1000)
+    const timer = setTimeout(() => { if (pendingQuestions.delete(id)) resolve('(no answer — the user did not respond in time)') }, 10 * 60 * 1000)
+    controller.signal.addEventListener('abort', () => {
+      clearTimeout(timer)
+      if (pendingQuestions.delete(id)) resolve('(no answer — the connection dropped)')
+    }, { once: true })
   })
 
   // let this agent consult the OTHER agents (peers) via the ask_agent tool
@@ -3021,21 +3887,75 @@ app.post('/api/chat', async (req, res) => {
     return `${target.name} says:\n${answer.trim()}`
   }
 
+  // Read-only research subagents (the `research` tool; TG-514). Each question
+  // is its own sub-turn on the cheap model with its own context and only
+  // read_file + read-only run_command; they run in parallel, and only the
+  // answers come back into the main turn's context.
+  const research = async questions => {
+    const qs = (Array.isArray(questions) ? questions : [questions]).map(q => String(q || '').trim()).filter(Boolean).slice(0, 5)
+    if (!qs.length) return { text: 'Provide at least one question to research.', subagents: [] }
+    const { provider: up, model: cheap } = await pickUtilityModel(provider, session.model)
+    const upKey = config.keys[up.id] || apiKey
+    const upOAuth = Boolean(config.oauth[up.id])
+    emit({ type: 'notice', text: `Researching ${qs.length === 1 ? 'one question' : `${qs.length} questions`} in parallel on ${cheap}…` })
+    const persona = `You are a research subagent. Another agent handed you ONE question about the code in this workspace and will read your answer without seeing anything you read, so make it self-contained. Find the answer by reading — read_file, and read-only commands such as grep, rg, find, ls, git log, git grep. Be economical: a few targeted reads, not the whole tree. Then reply in this shape:
+
+Answer: the answer in plain words, with file paths and line numbers where you can.
+
+Files that matter:
+- path/to/file.js:LINE — one line on why this file matters to the question
+
+If you could not find it, say so plainly and say where you looked. Do not guess beyond what you read.`
+    const st = session.stats || (session.stats = { turns: 0, inTokens: 0, outTokens: 0, llmMs: 0, toolMs: 0 })
+    const runOne = async (question, model) => {
+      const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: question }] }
+      const sub = { question, model, inTokens: 0, outTokens: 0, cachedIn: 0, rounds: 0, tools: 0, ms: 0 }
+      let answer = ''
+      const t0 = Date.now()
+      await runTurn({
+        provider: up, model, apiKey: upKey,
+        getAccessToken: upOAuth ? () => validAccessToken(up.id, config, saveConfig) : null,
+        getAccountId: upOAuth ? () => config.oauth[up.id]?.accountId || null : null,
+        session: tmp, useTools: true, readOnly: true, maxRounds: 15, computerControl: false,
+        persona, skills: [],
+        emit: ev => {
+          if (ev.type === 'usage') { sub.inTokens += ev.input || 0; sub.outTokens += ev.output || 0; sub.cachedIn += ev.cacheRead || 0 }
+          if (ev.type === 'round_start') sub.rounds += 1
+          if (ev.type === 'tool_start') sub.tools += 1
+          if (ev.type === 'text_delta') answer += ev.text
+        },
+        requestApproval: null, signal: controller.signal
+      })
+      sub.ms = Date.now() - t0
+      sub.answer = answer.trim()
+      return sub
+    }
+    const results = await Promise.all(qs.map(async question => {
+      try { return await runOne(question, cheap) } catch (e) {
+        if (controller.signal.aborted) return { question, model: cheap, error: 'the turn was interrupted', inTokens: 0, outTokens: 0, ms: 0 }
+        // ⚠️ THE CHEAP MODEL NOT BEING ON THIS ACCOUNT MUST NOT KILL THE
+        // FEATURE — the same fallback utilityTurn makes. One retry on the
+        // chat's own model; a second failure is reported, not hidden.
+        if (cheap !== session.model) {
+          try { return await runOne(question, session.model) } catch (e2) { e = e2 }
+        }
+        emit({ type: 'notice', text: `A research subagent failed: ${e.message}` })
+        return { question, model: cheap, error: e.message, inTokens: 0, outTokens: 0, ms: 0 }
+      }
+    }))
+    // Counted into the session under their own heading — like housekeeping,
+    // they are real spend that is not the chat's own model.
+    for (const r of results) { st.researchIn = (st.researchIn || 0) + (r.inTokens || 0); st.researchOut = (st.researchOut || 0) + (r.outTokens || 0); st.researchCalls = (st.researchCalls || 0) + (r.error ? 0 : 1) }
+    const text = results.map((r, i) => `### ${i + 1}. ${r.question}
+${r.error ? `(no answer: ${r.error})` : (r.answer || '(the subagent returned nothing)')}`).join('\n\n')
+    return { text, subagents: results.map(({ answer, ...rest }) => rest) }
+  }
+
   // one-shot summarizer used by auto-compaction (runs on the session's model, no tools)
   const summarize = async text => {
     const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: `Summarize this conversation so it can continue without losing context. Preserve: decisions made, files created or edited, the current task and its state, and any open questions or next steps. Be concise but complete; use short bullet points.\n\n${text}` }] }
-    let out = ''
-    try {
-      await runTurn({
-        provider, model: session.model, apiKey,
-        getAccessToken: hasOAuth ? () => validAccessToken(provider.id, config, saveConfig) : null,
-        getAccountId: hasOAuth ? () => config.oauth[provider.id]?.accountId || null : null,
-        session: tmp, useTools: false, computerControl: false, persona: '', skills: [],
-        emit: ev => { if (ev.type === 'text_delta') out += ev.text },
-        requestApproval: null, signal: controller.signal
-      })
-    } catch {}
-    return out
+    // housekeeping runs on a cheap model and IS counted — see utilityTurn
+    return await utilityTurn({ provider, apiKey, session, tmp, signal: controller.signal })
   }
 
   const memoryOn = config.settings.memory !== false
@@ -3073,10 +3993,103 @@ app.post('/api/chat', async (req, res) => {
       if (plan.trim()) planAddendum = `[A lead model has planned the approach below — follow it, adapting as needed:]\n${plan.trim()}`
     }
   }
+  // Spoken in, spoken out: the reply is read aloud, so it has to lead with a
+  // sentence. Volatile, so it travels with the plan text, not the persona.
+  if (spoken) planAddendum = planAddendum ? `${planAddendum}\n\n${VOICE_ADDENDUM}` : VOICE_ADDENDUM
+  // The model must know a server exists that it was not handed, or it will say
+  // "I have no access to Linear" to someone who set Linear up an hour ago.
+  if (mcpSkipped.length) {
+    const line = `MCP tools not attached to this message (judged not needed): ${mcpSkipped.map(s => s.name).join(', ')}. If the task turns out to need one, say so plainly and ask the user to send the request again naming it.`
+    planAddendum = planAddendum ? `${planAddendum}\n\n${line}` : line
+  }
+  if (skillsSkipped.length) {
+    const line = `Skills the user has on but not loaded for this message (judged not needed): ${skillsSkipped.map(s => s.name).join(', ')}. If one turns out to apply, say so and ask the user to send the message again with /${skillsSkipped[0].name.toLowerCase().replace(/\s+/g, '-')} or the skill named.`
+    planAddendum = planAddendum ? `${planAddendum}\n\n${line}` : line
+  }
+
+  // ⚠️ WHICH MODEL ANSWERS THIS MESSAGE. Easy messages go to a fast model on
+  // the same provider (server/decide.js chooseModel: Jev with a key, a cheap
+  // model as the judge without one, off with neither). The reply carries
+  // `routed` so the transcript says who answered and why. Same provider only:
+  // the request below is built for THIS provider's auth.
+  let turnModel = session.model
+  let routed = null
+  // Jev Router already picks the model for each message; routing it again would pick for the picker.
+  if (config.settings.smartRouting !== false && !session.group && !session.planMode && !agent?.model && session.model !== JEV_ROUTER) {
+    try {
+      const { chooseModel, decide } = await import('./decide.js')
+      const fast = await pickUtilityModel(provider, session.model)
+      const fastModel = fast.provider.id === provider.id ? fast.model : null
+      const judgeFn = config.keys.openrouter ? null : async (state, q) => {
+        const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: `You are sorting one chat message by difficulty. ${q.instructions}\n\nEASY means: ${q.criteria.true}\nHARD means: ${q.criteria.false}\n\nEarlier messages (context only):\n${state.earlier_messages.map(m => '- ' + m).join('\n') || '(none)'}\n\nLatest message:\n${state.latest_message}\n\nAnswer with exactly one word: EASY or HARD.` }] }
+        const out = await utilityTurn({ provider, apiKey, session, tmp, signal: controller.signal })
+        return /^\s*easy\b/i.test(out) ? 0.9 : /^\s*hard\b/i.test(out) ? 0.1 : null
+      }
+      const pick = await chooseModel({ message: text, attachments, history: session.messages, sessionModel: session.model, fastModel, planMode: session.planMode, group: session.group, agentModel: agent?.model, decideFn: decide, judgeFn, apiKey: config.keys.openrouter, sessionId, signal: controller.signal })
+      if (pick.p != null) {
+        const st = session.stats || (session.stats = { turns: 0, inTokens: 0, outTokens: 0, llmMs: 0, toolMs: 0 })
+        st.decisions = (st.decisions || 0) + 1
+        decided.route = { p: pick.p, judge: pick.judge, routed: pick.routed, from: session.model, to: pick.model, bar: 0.8 }
+      } else decided.route = { reason: pick.reason }
+      if (pick.routed) { turnModel = pick.model; routed = { from: session.model, p: pick.p, judge: pick.judge } }
+      console.log(`[route] ${pick.routed ? `${session.model} → ${pick.model}` : `kept ${session.model}`} · ${pick.reason}${pick.p != null ? ` (${Math.round(pick.p * 100)}% easy, ${pick.judge})` : ''}${fastModel ? '' : ' · no fast model on ' + provider.id}`)
+    } catch (e) { console.error('[route]', e.message) }
+  }
+
+  // ⚠️ A SNAPSHOT BEFORE THE TURN, so the reply's changes can be undone
+  // (server/checkpoints.js). Not the home folder; not a folder that proved
+  // slow. `session.checkpointNote` is set once so the chat says why not.
+  let ckBefore = null
+  if (config.settings.checkpoints !== false) {
+    const el = ckEligible(session.cwd)
+    if (el.ok) { const r = await ckSnapshot(RADIANT_DIR, session.cwd, 'before turn'); ckBefore = r?.sha || null }
+    else if (!session.checkpointNote && session.messages.filter(m => m.role === 'user').length === 1) { session.checkpointNote = el.reason }
+  }
+
+  // the reply-vs-evidence check, when there is a key to ask with
+  let verifyClaims = null
+  if (config.settings.verifyClaims !== false && config.keys.openrouter) {
+    const { verifyClaims: vc, decide } = await import('./decide.js')
+    verifyClaims = async ({ text, toolParts }) => {
+      const v = await vc({ text, toolParts, decideFn: decide, apiKey: config.keys.openrouter, sessionId, signal: controller.signal })
+      if (v) (decided.claims ||= []).push({ claims: v.claims, unsupported: v.unsupported, bars: { claim: 0.6, support: 0.3 } })
+      return v
+    }
+  }
+
+  // Relevance trimming (providers.js setAsideStale): Jev says which older tool
+  // results the task no longer needs once a chat passes half its window.
+  // Without an OpenRouter key it is off, and trimming stays age-only as before.
+  let judgeRelevance = null
+  if (config.settings.relevanceTrim !== false && config.keys.openrouter) {
+    const { chooseStale, decide } = await import('./decide.js')
+    judgeRelevance = async args => {
+      const v = await chooseStale({ ...args, decideFn: decide, apiKey: config.keys.openrouter, sessionId, signal: controller.signal })
+      if (v) (decided.relevance ||= []).push({ judged: v.stale.length + v.kept.length, stale: v.stale.length, bar: 0.25 })
+      return v
+    }
+  }
+
+  // The workspace's own rules file(s), loaded into every turn unless turned off.
+  // Announced once per session (again only if the folder — and its rules — change),
+  // so it is not a per-turn line in the transcript.
+  const projectRules = (config.settings.projectRules !== false && session.useTools !== false && !session.group)
+    ? loadProjectRules(session.cwd)
+    : null
+  if (projectRules && projectRules.files.length) {
+    const sig = projectRules.files.join(',')
+    if (rulesNoticed.get(sessionId) !== sig) {
+      rulesNoticed.set(sessionId, sig)
+      emit({ type: 'notice', text: `Loaded this project's rules from ${projectRules.files.join(', ')} — the agent will follow them here.` })
+    }
+  }
 
   const common = {
     provider,
-    model: session.model,
+    model: turnModel,
+    routed,
+    verifyClaims,
+    judgeRelevance,
     apiKey,
     getAccessToken: hasOAuth ? () => validAccessToken(provider.id, config, saveConfig) : null,
     getAccountId: hasOAuth ? () => config.oauth[provider.id]?.accountId || null : null,
@@ -3084,6 +4097,17 @@ app.post('/api/chat', async (req, res) => {
     memory,
     summarize,
     autoCompact: config.settings.autoCompact !== false,
+    // Per-turn spend budget (tokens). The turn runs to completion unless it
+    // reaches this, then it pauses and asks. undefined = the built-in default;
+    // 0 = no budget (run to completion). Settings → Models → Long builds.
+    turnTokenBudget: Number.isFinite(Number(config.settings.turnTokenBudget)) ? Number(config.settings.turnTokenBudget) : undefined,
+    // The workspace's own rules file(s) — AGENTS.md/CLAUDE.md/.clinerules — loaded
+    // into the prompt so the agent follows the project's conventions. On unless
+    // turned off, and only when the chat has a real project folder.
+    projectRules,
+    // How much of a local model's context Radiant will fill before it trims.
+    // 0 means "use whatever Ollama loaded it with". See LOCAL_CONTEXT_DEFAULT.
+    localContext: Number.isFinite(Number(config.settings.localContext)) ? Number(config.settings.localContext) : undefined,
     autoApproveComputer: config.settings.fullAutomation === true,
     cachingEnabled: config.settings.promptCaching !== false,
     cacheTtl: config.settings.cacheTtl === '1h' ? '1h' : '5m',
@@ -3101,13 +4125,49 @@ app.post('/api/chat', async (req, res) => {
       // group chat: each participant agent responds in turn, seeing the others' replies
       const names = participants.map(id => agentsStore.get(id)?.name).filter(Boolean)
       const groupNames = Object.fromEntries(participants.map(id => [id, agentsStore.get(id)?.name || 'Agent']))
-      for (const pid of participants) {
+      // @Name picks who ACTS this turn — with tools; @others sweeps the rest in
+      // to RE-PLAN, without. See group.js for why those must not read alike.
+      const addr = addressing(text, participants.map(id => ({ id, name: groupNames[id] })))
+      const named = addr.named
+      // ⚠️ THE ROOM OPTION, issue #18. iandouglas: "when sending output from one
+      // agent to another, ask that second agent to evaluate if its previous
+      // work/planning needs to change." With it on, naming one agent sweeps the
+      // rest in automatically — the same thing typing @others does by hand, so
+      // there is one behaviour to understand rather than two.
+      const auto = Boolean(session.groupFollowUp) && named.length > 0
+      const swept = addr.swept.length
+        ? addr.swept
+        : (auto ? participants.filter(id => !named.includes(id) && !addr.excluded.includes(id)) : [])
+      const speakers = (named.length || swept.length) ? [...named, ...swept] : participants
+      if (named.length || swept.length) {
+        const nameList = ids => ids.map(id => groupNames[id]).join(' and ')
+        const parts = []
+        if (named.length) parts.push(`${nameList(named)} ${named.length === 1 ? 'is' : 'are'} acting on this`)
+        if (swept.length) parts.push(`${nameList(swept)} ${swept.length === 1 ? 'is' : 'are'} updating ${swept.length === 1 ? 'its' : 'their'} own plan`)
+        if (addr.excluded.length) parts.push(`${nameList(addr.excluded)} sits this one out`)
+        emit({ type: 'notice', text: parts.join('; ') + '.' })
+      }
+      for (const pid of speakers) {
         if (controller.signal.aborted) break
         const ag = agentsStore.get(pid)
         if (!ag) continue
         emit({ type: 'agent_turn', agentId: pid, name: ag.name })
-        const groupPersona = `${ag.persona || ''}\n\nThis is a group discussion between ${names.join(', ')}. You are ${ag.name}. The other participants' messages are shown to you tagged like "[Name]: …". Speak only as yourself, in the first person, briefly. Add something new — build on or respectfully challenge what the others said; do not repeat them or role-play the other participants.`
-        await runTurn({ ...common, agentId: pid, groupSpeakerId: pid, groupNames, persona: groupPersona, skills: [], useTools: false, computerControl: false })
+        const acting = named.includes(pid)
+        const replanning = swept.includes(pid)
+        const persona = groupPersona(ag.persona, {
+          names, self: ag.name, addressed: acting || replanning,
+          others: names.filter(n => n !== ag.name),
+          role: acting ? 'act' : 'replan'
+        })
+        await runTurn({
+          ...common, agentId: pid, groupSpeakerId: pid, groupNames, persona,
+          // Only the agent doing the work gets tools. A re-planning agent is
+          // revising its own notes; four agents with tools on one folder is
+          // the thing addressing exists to prevent.
+          skills: acting ? mergedSkills : [],
+          useTools: acting && session.useTools !== false,
+          computerControl: acting && Boolean(session.computerControl)
+        })
       }
     } else {
       await runTurn({
@@ -3119,32 +4179,72 @@ app.post('/api/chat', async (req, res) => {
         skills: mergedSkills,
         askAgent,
         peerAgents,
+        research,
+        board: args => boardTool(args, session),
+        whiteboard: config.settings.whiteboard?.chatAccess ? args => whiteboardTool(args, session) : null,
         planMode: Boolean(session.planMode),
         effort: session.effort || 'auto',
         onPlanExit: () => { session.planMode = false; emit({ type: 'plan_mode', on: false }) }
       })
     }
-    // auto-title a still-unnamed session from its first user message
+    // the turn's decisions ride on its reply, for replay
+    {
+      const lastA = [...session.messages].reverse().find(m => m.role === 'assistant')
+      if (lastA && Object.keys(decided).length) lastA.decisions = decided
+      // and so does its checkpoint: before/after shas plus the files between them
+      if (lastA && ckBefore) {
+        const touchedFiles = (lastA.parts || []).some(p => p.type === 'tool' && /^(write_file|edit_file|run_command)$/.test(p.name) && !p.denied)
+        if (touchedFiles) {
+          const after = await ckSnapshot(RADIANT_DIR, session.cwd, 'after turn')
+          if (after?.sha) {
+            const ch = after.sha === ckBefore ? [] : await ckChanges(RADIANT_DIR, session.cwd, ckBefore, after.sha).catch(() => [])
+            lastA.checkpoint = { before: ckBefore, after: after.sha, files: ch.length, changes: ch.slice(0, 200) }
+          }
+        }
+      }
+    }
+    // ⚠️ ONE DECISION BEFORE THREE WRITERS. A title, a memory distiller and a
+    // skill reflection each cost a model call after every turn — on "thanks"
+    // as much as on real work. One Jev request (decide.js chooseHousekeeping)
+    // says which are worth running; unreachable, all three run as before.
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim().replace(/^["'#\s]+|["'.…\s]+$/g, '').slice(0, 56)
     const firstUser = session.messages.find(m => m.role === 'user')
+    const cloud = ['anthropic', 'openai', 'openrouter', 'nousresearch'].includes(provider.id)
+    const hk = await (async () => {
+      const lastUser = [...session.messages].reverse().find(m => m.role === 'user')
+      const lastAsst = [...session.messages].reverse().find(m => m.role === 'assistant')
+      const wantTitle = Boolean(firstUser?.text && session.autoTitle !== false && cloud && session.messages.filter(m => m.role === 'user').length === 1)
+      const wantMemory = Boolean(memoryOn && !session.group)
+      const wantSkill = Boolean(config.settings.suggestSkills !== false && cloud && !session.group)
+      if (!config.keys.openrouter || controller.signal.aborted) return { title: wantTitle, memory: wantMemory, skill: wantSkill, decided: false }
+      try {
+        const { chooseHousekeeping, decide } = await import('./decide.js')
+        const r = await chooseHousekeeping({
+          userText: lastUser?.text, assistantText: (lastAsst?.parts || []).filter(p => p.type === 'text').map(p => p.text).join(' ') + (troubleLog(lastAsst?.parts || []) ? '\n\n[tool calls that failed, then what came next]\n' + troubleLog(lastAsst?.parts || []) : ''),
+          toolNames: [...new Set((lastAsst?.parts || []).filter(p => p.type === 'tool' && p.name).map(p => p.name))],
+          heuristicTitle: clean((firstUser?.text || '').split(' ').slice(0, 8).join(' ')),
+          wantTitle, wantMemory, wantSkill, decideFn: decide, apiKey: config.keys.openrouter, sessionId, signal: controller.signal
+        })
+        if (r.decided) {
+          decided.housekeeping = { p: r.p, ran: { title: r.title, memory: r.memory, skill: r.skill }, bars: { title_ok: 0.7, memory: 0.3, skill: 0.5 } }
+          const st = session.stats || (session.stats = { turns: 0, inTokens: 0, outTokens: 0, llmMs: 0, toolMs: 0 })
+          st.decisions = (st.decisions || 0) + 1
+          st.decisionCost = (st.decisionCost || 0) + (r.usage?.cost || 0)
+          console.log(`[housekeeping] title ${r.title ? 'write' : 'skip'} · memory ${r.memory ? 'write' : 'skip'} · skill ${r.skill ? 'write' : 'skip'}` + (r.p ? ` (${Object.entries(r.p).filter(([, v]) => v != null).map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(', ')})` : ''))
+        }
+        return r
+      } catch { return { title: wantTitle, memory: wantMemory, skill: wantSkill, decided: false } }
+    })()
+    // auto-title a still-unnamed session from its first user message
     if (firstUser?.text && session.autoTitle !== false && !controller.signal.aborted) {
-      const clean = s => (s || '').replace(/\s+/g, ' ').trim().replace(/^["'#\s]+|["'.…\s]+$/g, '').slice(0, 56)
       // fast heuristic fallback: first several words of the request
       let t = clean(firstUser.text.split(' ').slice(0, 8).join(' '))
       // nicer LLM title, but only for cloud models (local ones are slow / echo the prompt)
-      const cloud = ['anthropic', 'openai', 'openrouter', 'nousresearch'].includes(provider.id)
-      if (cloud) {
+      if (cloud && hk.title) {
         try {
           const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: `Reply with ONLY a 3-6 word title (no quotes, no punctuation) summarizing this coding request:\n\n${firstUser.text.slice(0, 600)}` }] }
-          let out = ''
-          await runTurn({
-            provider, model: session.model, apiKey,
-            getAccessToken: hasOAuth ? () => validAccessToken(provider.id, config, saveConfig) : null,
-            getAccountId: hasOAuth ? () => config.oauth[provider.id]?.accountId || null : null,
-            session: tmp, useTools: false, computerControl: false, persona: '', skills: [],
-            emit: ev => { if (ev.type === 'text_delta') out += ev.text },
-            requestApproval: null, signal: controller.signal
-          })
-          out = clean(out.split('\n').find(l => l.trim()) || '')
+          const raw = await utilityTurn({ provider, apiKey, session, tmp, signal: controller.signal })
+          const out = clean(raw.split('\n').find(l => l.trim()) || '')
           // use it unless the model just echoed the request
           if (out && !firstUser.text.toLowerCase().startsWith(out.toLowerCase().slice(0, 20))) t = out
         } catch {}
@@ -3165,21 +4265,16 @@ app.post('/api/chat', async (req, res) => {
     const FROM_ELSEWHERE = /^(fetch_url|web_search|browser_|mcp__)/
     const readElsewhere = (m => (m?.parts || []).some(p => p.type === 'tool' && FROM_ELSEWHERE.test(p.name || '')))(
       [...session.messages].reverse().find(m => m.role === 'assistant'))
-    if (memoryOn && !readElsewhere && !session.group && !controller.signal.aborted) {
+    if (memoryOn && hk.memory && !readElsewhere && !session.group && !controller.signal.aborted) {
       try {
         const lastUser = [...session.messages].reverse().find(m => m.role === 'user')
         const lastAsst = [...session.messages].reverse().find(m => m.role === 'assistant')
-        const exchange = `User: ${(lastUser?.text || '').slice(0, 1500)}\n\nAssistant: ${(lastAsst?.parts || []).filter(p => p.type === 'text').map(p => p.text).join(' ').slice(0, 1500)}`
-        const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: `From this exchange, extract any NEW durable facts worth remembering long-term about the USER or their PROJECT — preferences, decisions, names, conventions, tools/environment, or goals. Only lasting facts, not task-specific chatter or one-off requests. Write each as a short standalone sentence, one per line. If there is nothing durable, reply exactly "none".\n\n${exchange}` }] }
-        let out = ''
-        await runTurn({
-          provider, model: session.model, apiKey,
-          getAccessToken: hasOAuth ? () => validAccessToken(provider.id, config, saveConfig) : null,
-          getAccountId: hasOAuth ? () => config.oauth[provider.id]?.accountId || null : null,
-          session: tmp, useTools: false, computerControl: false, persona: '', skills: [],
-          emit: ev => { if (ev.type === 'text_delta') out += ev.text },
-          requestApproval: null, signal: controller.signal
-        })
+        // the lessons live in the tool calls, not the prose: a call that failed
+        // and the one that followed it are the failed-then-worked shape
+        const trouble = troubleLog(lastAsst?.parts || [])
+        const exchange = `User: ${(lastUser?.text || '').slice(0, 1500)}\n\nAssistant: ${(lastAsst?.parts || []).filter(p => p.type === 'text').map(p => p.text).join(' ').slice(0, 1500)}${trouble ? `\n\nTool calls that failed, and what came next:\n${trouble}` : ''}`
+        const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: `From this exchange, extract anything worth remembering long-term: NEW durable facts about the USER or their PROJECT — preferences, decisions, names, conventions, tools/environment, goals — AND lessons about how the work is done here: something that failed and then worked, a flag or step a tool needs, a source that had the answer when another did not. Only lasting things, not task-specific chatter or one-off requests. Write each as a short standalone sentence a future assistant can act on, one per line. If there is nothing durable, reply exactly "none".\n\n${exchange}` }] }
+        const out = await utilityTurn({ provider, apiKey, session, tmp, signal: controller.signal })
         if (out && !/^\s*none\b/i.test(out.trim())) {
           // Replacing a fact is not adding one. addFacts used to return the two
           // summed, so restating a preference reported facts remembered when the
@@ -3193,26 +4288,17 @@ app.post('/api/chat', async (req, res) => {
     // skillsmith: draft a reusable-skill proposal from procedural work (best-effort,
     // cloud models only, and only when the turn looks skill-worthy). Never auto-saves.
     const suggestOn = config.settings.suggestSkills !== false
-    const cloud = ['anthropic', 'openai', 'openrouter', 'nousresearch'].includes(provider.id)
-    if (suggestOn && cloud && !session.group && !controller.signal.aborted) {
+    if (suggestOn && hk.skill && cloud && !session.group && !controller.signal.aborted) {
       try {
         const lastUser = [...session.messages].reverse().find(m => m.role === 'user')
         const lastAsst = [...session.messages].reverse().find(m => m.role === 'assistant')
         const alreadyPending = (config.skillSuggestions || []).some(s => s.sessionId === session.id)
-        if (!alreadyPending && shouldReflect(lastUser, lastAsst)) {
+        if (!alreadyPending && (hk.decided || shouldReflect(lastUser, lastAsst))) {
           const asstText = (lastAsst?.parts || []).filter(p => p.type === 'text').map(p => p.text).join(' ')
           const toolNames = [...new Set((lastAsst?.parts || []).filter(p => p.type === 'tool' && p.name).map(p => p.name))].join(', ')
           const exchange = `User: ${(lastUser?.text || '').slice(0, 1800)}\n\nAssistant (tools used: ${toolNames || 'none'}): ${asstText.slice(0, 1800)}`
           const tmp = { cwd: session.cwd, messages: [{ role: 'user', text: reflectionPrompt(exchange, skillsStore.list()) }] }
-          let out = ''
-          await runTurn({
-            provider, model: session.model, apiKey,
-            getAccessToken: hasOAuth ? () => validAccessToken(provider.id, config, saveConfig) : null,
-            getAccountId: hasOAuth ? () => config.oauth[provider.id]?.accountId || null : null,
-            session: tmp, useTools: false, computerControl: false, persona: '', skills: [],
-            emit: ev => { if (ev.type === 'text_delta') out += ev.text },
-            requestApproval: null, signal: controller.signal
-          })
+          const out = await utilityTurn({ provider, apiKey, session, tmp, signal: controller.signal })
           const proposal = parseProposal(out)
           if (proposal) {
             const sug = addSuggestion(config, proposal, session.id)
@@ -3222,8 +4308,47 @@ app.post('/api/chat', async (req, res) => {
       } catch {}
     }
   } catch (e) {
-    if (!controller.signal.aborted) emit({ type: 'error', message: e.message })
+    // ⚠️ AN OUTAGE IS NOT THE END OF THE TURN if a fallback is set and nothing
+    // had happened yet. See fallback.js for what counts and what does not.
+    const fb = config.settings.fallback || null
+    const assistant = session.messages[session.messages.length - 1]
+    const verdict = controller.signal.aborted ? { ok: false } : shouldFallBack({ message: e.message, assistant: assistant?.role === 'assistant' ? assistant : null, current: { provider: provider.id, model: session.model }, fallback: fb })
+    const fbProvider = verdict.ok ? config.providers.find(p => p.id === fb.provider) : null
+    if (verdict.ok && fbProvider && !session.group) {
+      if (assistant?.role === 'assistant') session.messages.pop()
+      emit({ type: 'notice', text: fallbackNotice({ current: { provider: provider.id, providerName: provider.name, model: session.model }, fallback: fb, message: e.message }) })
+      const fbOAuth = Boolean(config.oauth[fbProvider.id])
+      try {
+        await runTurn({
+          ...common,
+          provider: fbProvider,
+          model: fb.model,
+          apiKey: config.keys[fbProvider.id],
+          getAccessToken: fbOAuth ? () => validAccessToken(fbProvider.id, config, saveConfig) : null,
+          getAccountId: fbOAuth ? () => config.oauth[fbProvider.id]?.accountId || null : null,
+          useTools: session.useTools !== false,
+          computerControl: Boolean(session.computerControl),
+          persona: basePersona,
+          planAddendum,
+          skills: mergedSkills,
+          askAgent,
+          research,
+          board: args => boardTool(args, session),
+        whiteboard: config.settings.whiteboard?.chatAccess ? args => whiteboardTool(args, session) : null,
+          peerAgents,
+          planMode: Boolean(session.planMode),
+          effort: session.effort || 'auto',
+          onPlanExit: () => { session.planMode = false; emit({ type: 'plan_mode', on: false }) }
+        })
+      } catch (e2) {
+        if (!controller.signal.aborted) recordTurnFailure(session, emit, `${e.message} — and the fallback (${fb.model}) failed too: ${e2.message}`)
+      }
+    } else if (!controller.signal.aborted) recordTurnFailure(session, emit, e.message)
   } finally {
+    stopHeartbeat()
+    // An aborted turn threw nothing and emitted nothing that survives — say so
+    // in the transcript before it is written, or the chat keeps its empty reply.
+    if (controller.signal.aborted) recordTurnStopped(session, { byUser: Boolean(activeTurns.get(sessionId)?.stoppedByUser) })
     activeTurns.delete(sessionId)
     saveTurnSession(session)
     emit({ type: 'closed' })
@@ -3250,7 +4375,9 @@ app.post('/api/answer-question', (req, res) => {
 
 app.post('/api/abort', (req, res) => {
   const turn = activeTurns.get(req.body.sessionId)
-  if (turn) turn.controller.abort()
+  // Mark it BEFORE aborting: the turn's finally reads this to tell "you
+  // pressed Stop" from "the connection died", which are different sentences.
+  if (turn) { turn.stoppedByUser = true; turn.controller.abort() }
   res.json({ ok: true })
 })
 
@@ -3348,19 +4475,34 @@ wss.on('connection', (ws, req) => {
 
 // Resolves with the bound port once listening; falls back to a random free
 // port if the default is taken (e.g. a dev instance is already running).
+// ⚠️ THE FALLBACK PORTS MUST BE THE ONES THE EXTENSION PROBES. When 5834 is busy
+// (a dev instance, a second copy), the server used to fall back to listen(0) — a
+// RANDOM port. But the Chrome extension can only look for Radiant on a fixed list
+// (extension/sw.js DEFAULT_PORTS), so a random port meant the extension could
+// never find the app: it showed "Not connected" forever and the agent quietly
+// used its own browser instead. So walk the SAME list the extension probes, and
+// only fall to a random port as a last resort (the app still runs; the extension
+// just will not find that one). Keep this array equal to sw.js's; test-ext-ports
+// fails if they drift.
+export const EXT_PORTS = [5834, 5934, 5835, 5836, 5837]
 export const ready = new Promise((resolve, reject) => {
   // ⚠️ RECORD THE PORT WE ACTUALLY GOT. The same-origin allowlist above compares
   // against it, so a fallback bind that left boundPort at 5834 would lock the
   // app's own window out of its own server.
   const up = () => { boundPort = server.address().port; resolve(boundPort) }
-  server.once('error', err => {
-    if (err.code === 'EADDRINUSE') {
-      server.listen(0, BIND_HOST, up)
-    } else {
-      reject(err)
-    }
-  })
-  server.listen(PORT, BIND_HOST, up)
+  // An explicit RADIANT_PORT (dev, tests) is honoured as-is; only the default
+  // 5834 walks the shared list, because that is the one the extension hunts for.
+  const candidates = PORT === 5834 ? EXT_PORTS : [PORT]
+  const tryAt = i => {
+    server.removeAllListeners('error')
+    server.once('error', err => {
+      if (err.code !== 'EADDRINUSE') return reject(err)
+      if (i + 1 < candidates.length) tryAt(i + 1)
+      else { server.removeAllListeners('error'); server.once('error', reject); server.listen(0, BIND_HOST, up) }
+    })
+    server.listen(candidates[i], BIND_HOST, up)
+  }
+  tryAt(0)
 })
 // ⚠️ SET UP THE AWAY-FROM-HOME ADDRESS AT BOOT, not only when the checkbox is
 // flipped. Tony's bottom line: "i would like people using their iphone away from

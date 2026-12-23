@@ -88,6 +88,7 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "list", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "downloaded", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagnose", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "download", returnType: CAPPluginReturnPromise),
         // ⚠️ A method missing from THIS list compiles, links, and has a live
         // ObjC selector — and Capacitor still refuses the call at runtime. It
@@ -97,7 +98,9 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "generate", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "diskInfo", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "deviceInfo", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "deviceInfo", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "addCustom", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "removeCustom", returnType: CAPPluginReturnPromise)
     ]
 
     /// A short, curated list rather than every model on Hugging Face.
@@ -113,6 +116,14 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         var vision: Bool = false
         /// Reads short clips as well as stills.
         var video: Bool = false
+        /// Its template opens the thinking block in the prompt (DeepSeek R1),
+        /// so the reply carries only "</think>". The chat hides the reasoning
+        /// from the first word instead of waiting for a tag that never opens.
+        var thinks: Bool = false
+        /// The first build whose engine can load it. Read only by
+        /// scripts/catalog-export.py, which publishes such a row where older
+        /// builds cannot see it; this build already qualifies.
+        var minBuild: Int? = nil
     }
     /// ⚠️ SIZES ARE MEASURED, NOT ESTIMATED. Each is the summed blob size from
     /// huggingface.co/api/models/<id>?blobs=true, because the download progress
@@ -177,6 +188,15 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
               gb: 5.22, config: LLMRegistry.gemma_2_9b_it_4bit),
 
         // ---- Alibaba ----
+        Entry(id: "qwen3.5-0.8b", name: "Qwen 3.5 0.8B", maker: "Alibaba",
+              blurb: "Newest Qwen, small enough to answer instantly.",
+              gb: 0.65, config: rxRepo("mlx-community/Qwen3.5-0.8B-MLX-4bit", stop: "<|im_end|>")),
+        Entry(id: "qwen2.5-coder-7b", name: "Qwen 2.5 Coder 7B", maker: "Alibaba",
+              blurb: "Writes and explains code.",
+              gb: 4.3, config: rxRepo("mlx-community/Qwen2.5-Coder-7B-Instruct-4bit", stop: "<|im_end|>")),
+        Entry(id: "qwen3-4b-thinking", name: "Qwen 3 4B Thinking", maker: "Alibaba",
+              blurb: "Works through math and logic before it answers.",
+              gb: 2.28, config: rxRepo("mlx-community/Qwen3-4B-Thinking-2507-4bit", stop: "<|im_end|>"), thinks: true, minBuild: 28),
         Entry(id: "qwen3-0.6b", name: "Qwen 3 0.6B", maker: "Alibaba",
               blurb: "Tiny and instant. Quick questions and rewriting.",
               gb: 0.35, config: LLMRegistry.qwen3_0_6b_4bit),
@@ -200,8 +220,14 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
               blurb: "Built for phones. Fast at describing what is in a photo.",
               gb: 1.47, config: rxRepo("mlx-community/LFM2-VL-1.6B-4bit"), vision: true),
         Entry(id: "qwen2.5-vl-3b", name: "Qwen 2.5 VL 3B", maker: "Alibaba",
-              blurb: "The most capable of the picture models here. Good at charts and dense text.",
+              blurb: "Good at charts and dense text. The 3 VL below is its successor.",
               gb: 3.09, config: rxRepo("mlx-community/Qwen2.5-VL-3B-Instruct-4bit"), vision: true),
+        Entry(id: "qwen3-vl-2b", name: "Qwen 3 VL 2B", maker: "Alibaba",
+              blurb: "The newer generation of Qwen's picture models, in the size that fits any iPhone.",
+              gb: 1.78, config: rxRepo("mlx-community/Qwen3-VL-2B-Instruct-4bit"), vision: true),
+        Entry(id: "qwen3-vl-4b", name: "Qwen 3 VL 4B", maker: "Alibaba",
+              blurb: "The most capable of the picture models here. Reads screenshots, documents and charts.",
+              gb: 3.09, config: rxRepo("mlx-community/Qwen3-VL-4B-Instruct-4bit"), vision: true),
         Entry(id: "smolvlm2-video", name: "SmolVLM2 Video 500M", maker: "Hugging Face",
               blurb: "Watches a short clip and tells you what happened in it.",
               gb: 1.02, config: rxRepo("HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx"), vision: true, video: true),
@@ -212,6 +238,9 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         Entry(id: "qwen3.5-2b", name: "Qwen 3.5 2B", maker: "Alibaba",
               blurb: "Newest generation. Sharper reasoning for its size.",
               gb: 1.75, config: LLMRegistry.qwen3_5_2b_4bit),
+        Entry(id: "qwen2.5-coder-3b", name: "Qwen 2.5 Coder 3B", maker: "Alibaba",
+              blurb: "Tuned for writing and explaining code. Small enough to keep around.",
+              gb: 1.74, config: rxRepo("mlx-community/Qwen2.5-Coder-3B-Instruct-4bit")),
         Entry(id: "qwen3-4b", name: "Qwen 3 4B", maker: "Alibaba",
               blurb: "Noticeably smarter, and good at code.",
               gb: 2.28, config: rxRepo("mlx-community/Qwen3-4B-Instruct-2507-4bit")),
@@ -234,6 +263,9 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
               gb: 4.53, config: LLMRegistry.llama3_1_8B_4bit),
 
         // ---- Mistral ----
+        Entry(id: "ministral3-8b", name: "Ministral 3 8B", maker: "Mistral",
+              blurb: "Mistral's larger phone model. Needs a 12 GB iPhone or an iPad.",
+              gb: 5.60, config: rxRepo("mlx-community/Ministral-3-8B-Instruct-2512-4bit")),
         Entry(id: "ministral3-3b", name: "Ministral 3 3B", maker: "Mistral",
               blurb: "Mistral's edge model. Fluent, and good in French.",
               gb: 2.78, config: rxRepo("mlx-community/Ministral-3-3B-Instruct-2512-4bit")),
@@ -256,6 +288,12 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
               gb: 2.18, config: rxRepo("mlx-community/Phi-4-mini-instruct-4bit", stop: "<|end|>")),
 
         // ---- IBM ----
+        Entry(id: "granite4.2-3b", name: "Granite 4.2 3B", maker: "IBM",
+              blurb: "Steady all-rounder from IBM's newest family.",
+              gb: 2.07, config: rxRepo("ibm-granite/granite-4.2-3b-q4-mlx", stop: "<|im_end|>")),
+        Entry(id: "granite4.2-8b", name: "Granite 4.2 8B", maker: "IBM",
+              blurb: "Larger Granite for careful answers and documents.",
+              gb: 4.95, config: rxRepo("ibm-granite/granite-4.2-8b-q4-mlx", stop: "<|im_end|>")),
         Entry(id: "granite4-micro", name: "Granite 4.0 Micro", maker: "IBM",
               blurb: "Built for work: summarizing, extraction, tool use.",
               gb: 1.81, config: rxRepo("mlx-community/granite-4.0-h-micro-4bit")),
@@ -267,6 +305,15 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
               gb: 3.92, config: rxRepo("mlx-community/granite-4.0-h-tiny-4bit")),
 
         // ---- Liquid AI ----
+        Entry(id: "lfm2.5-vl-3b", name: "LFM2.5 VL 3B", maker: "Liquid AI",
+              blurb: "Describes photos and reads what is in them.",
+              gb: 2.39, config: rxRepo("LiquidAI/LFM2.5-VL-3B-MLX-4bit", stop: "<|im_end|>"), vision: true),
+        Entry(id: "lfm2.5-8b-a1b", name: "LFM2.5 8B A1B", maker: "Liquid AI",
+              blurb: "Big-model knowledge at small-model speed.",
+              gb: 4.85, config: rxRepo("LiquidAI/LFM2.5-8B-A1B-MLX-4bit", stop: "<|im_end|>")),
+        Entry(id: "lfm2.5-1.2b-thinking", name: "LFM2.5 1.2B Thinking", maker: "Liquid AI",
+              blurb: "A tiny model that reasons before it answers.",
+              gb: 0.66, config: rxRepo("LiquidAI/LFM2.5-1.2B-Thinking-MLX-4bit", stop: "<|im_end|>"), thinks: true, minBuild: 28),
         Entry(id: "lfm2-350m", name: "LFM2 350M", maker: "Liquid AI",
               blurb: "The lightest model here. Runs on anything, answers instantly.",
               gb: 0.2, config: rxRepo("mlx-community/LFM2-350M-4bit")),
@@ -281,12 +328,15 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
               gb: 4.18, config: LLMRegistry.lfm2_8b_a1b_3bit_mlx),
 
         // ---- DeepSeek ----
+        Entry(id: "deepseek-r1-0528-8b", name: "DeepSeek R1 0528 8B", maker: "DeepSeek",
+              blurb: "Thinks step by step. Newer and stronger than R1 7B.",
+              gb: 4.62, config: rxRepo("mlx-community/DeepSeek-R1-0528-Qwen3-8B-4bit"), thinks: true, minBuild: 28),
         Entry(id: "deepseek-r1-1.5b", name: "DeepSeek R1 1.5B", maker: "DeepSeek",
               blurb: "Thinks before it answers. Slower, better at problems.",
-              gb: 1.01, config: rxRepo("mlx-community/DeepSeek-R1-Distill-Qwen-1.5B-4bit")),
+              gb: 1.01, config: rxRepo("mlx-community/DeepSeek-R1-Distill-Qwen-1.5B-4bit"), thinks: true),
         Entry(id: "deepseek-r1-7b", name: "DeepSeek R1 7B", maker: "DeepSeek",
               blurb: "The same reasoning, with far more knowledge behind it.",
-              gb: 4.3, config: LLMRegistry.deepSeekR1_7B_4bit),
+              gb: 4.3, config: LLMRegistry.deepSeekR1_7B_4bit, thinks: true),
 
         // ---- Hugging Face ----
         Entry(id: "smollm2-360m", name: "SmolLM2 360M", maker: "Hugging Face",
@@ -299,7 +349,10 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         // ---- NVIDIA ----
         Entry(id: "nemotron3-4b", name: "Nemotron 3 Nano 4B", maker: "NVIDIA",
               blurb: "Built for reasoning and calling tools.",
-              gb: 2.25, config: rxRepo("mlx-community/NVIDIA-Nemotron-3-Nano-4B-4bit")),
+              gb: 2.25, config: rxRepo("mlx-community/NVIDIA-Nemotron-3-Nano-4B-4bit"),
+              // Dense Nemotron-H: needs the NemotronH fix in our engine fork
+              // (ml-explore/mlx-swift-lm#635); builds before 28 cannot load it.
+              minBuild: 28),
 
         // ---- LG ----
         Entry(id: "exaone4-1.2b", name: "EXAONE 4.0 1.2B", maker: "LG",
@@ -321,6 +374,68 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         Entry(id: "falcon-h1-3b", name: "Falcon H1 3B", maker: "TII",
               blurb: "The largest Falcon that still suits a phone.",
               gb: 1.78, config: rxRepo("mlx-community/Falcon-H1-3B-Instruct-4bit", stop: "<|im_end|>")),
+
+        // ---- OpenBMB ----
+        Entry(id: "minicpm5-1b", name: "MiniCPM 5 1B", maker: "OpenBMB",
+              blurb: "Tiny and quick, and surprisingly capable.",
+              gb: 0.62, config: rxRepo("mlx-community/MiniCPM5-1B-4bit", stop: "<|im_end|>")),
+        Entry(id: "minicpm5-2b", name: "MiniCPM 5 2B", maker: "OpenBMB",
+              blurb: "Small, fast, and good at everyday questions.",
+              gb: 1.43, config: rxRepo("openbmb/MiniCPM5-2B-MLX", stop: "<|im_end|>")),
+
+        // ---- Zhipu AI ----
+        Entry(id: "glm4-9b", name: "GLM 4 9B", maker: "Zhipu AI",
+              blurb: "Capable all-rounder, good at writing and code.",
+              gb: 5.31, config: rxRepo("mlx-community/GLM-4-9B-0414-4bit", stop: "<|user|>")),
+
+        // ---- Nanbeige ----
+        Entry(id: "nanbeige4.2-3b", name: "Nanbeige 4.2 3B", maker: "Nanbeige",
+              blurb: "Small model that reasons well for its size.",
+              gb: 3.32, config: rxRepo("mlx-community/Nanbeige4.2-3B-OptiQ-4bit", stop: "<|im_end|>")),
+
+        // ---- AI21 Labs ----
+        Entry(id: "jamba-reasoning-3b", name: "Jamba Reasoning 3B", maker: "AI21 Labs",
+              blurb: "Fast reasoner that handles long documents.",
+              gb: 1.75, config: rxRepo("mlx-community/AI21-Jamba-Reasoning-3B-4bit", stop: "<|im_end|>"), thinks: true, minBuild: 28),
+
+        // ---- Uncensored ----
+        // ⚠️ ON PURPOSE, AND ON ONE SHELF. Tony: no content filtering, and
+        // uncensored models must be findable. Each one was downloaded and asked
+        // a math question and a request a filtered model refuses before it went
+        // in (2026-09-25); all eleven answered both.
+        Entry(id: "dolphin3-llama3.2-1b", name: "Dolphin 3 Llama 3.2 1B", maker: "Uncensored",
+              blurb: "Tiny and quick, and answers anything.",
+              gb: 0.71, config: rxRepo("mlx-community/dolphin3.0-llama3.2-1B-4Bit", stop: "<|im_end|>")),
+        Entry(id: "josie-qwen3-1.7b", name: "Josiefied Qwen 3 1.7B", maker: "Uncensored",
+              blurb: "Small Qwen 3 that doesn't refuse.",
+              gb: 0.98, config: rxRepo("mlx-community/Josiefied-Qwen3-1.7B-abliterated-v1-4bit", stop: "<|im_end|>")),
+        Entry(id: "dolphin3-llama3.2-3b", name: "Dolphin 3 Llama 3.2 3B", maker: "Uncensored",
+              blurb: "Dolphin's everyday size. Answers anything.",
+              gb: 1.82, config: rxRepo("mlx-community/dolphin3.0-llama3.2-3B-4Bit", stop: "<|im_end|>")),
+        Entry(id: "josie-qwen3-4b", name: "Josiefied Qwen 3 4B", maker: "Uncensored",
+              blurb: "Qwen 3 4B with its refusals removed.",
+              gb: 2.28, config: rxRepo("mlx-community/Josiefied-Qwen3-4B-abliterated-v1-4bit", stop: "<|im_end|>")),
+        Entry(id: "huihui-qwen3.5-4b", name: "Huihui Qwen 3.5 4B", maker: "Uncensored",
+              blurb: "Newest Qwen, abliterated. Thinks before answering.",
+              gb: 3.05, config: rxRepo("mlx-community/Huihui-Qwen3.5-4B-Claude-4.6-Opus-abliterated-4bit", stop: "<|im_end|>"), thinks: true, minBuild: 28),
+        Entry(id: "gemma4-e2b-heretic", name: "Gemma 4 E2B Heretic", maker: "Uncensored",
+              blurb: "Google's Gemma 4 with its refusals removed.",
+              gb: 3.61, config: rxRepo("deadbydawn101/gemma-4-E2B-Heretic-Uncensored-mlx-4bit")),
+        Entry(id: "dolphin3-llama3.1-8b", name: "Dolphin 3 Llama 3.1 8B", maker: "Uncensored",
+              blurb: "The big Dolphin. Answers anything, in depth.",
+              gb: 4.53, config: rxRepo("mlx-community/Dolphin3.0-Llama3.1-8B-MLX-4bit", stop: "<|im_end|>")),
+        Entry(id: "hermes3-llama3.1-8b", name: "Hermes 3 Llama 3.1 8B", maker: "Uncensored",
+              blurb: "Nous Research's steerable, unfiltered model.",
+              gb: 4.53, config: rxRepo("mlx-community/Hermes-3-Llama-3.1-8B-4bit", stop: "<|im_end|>")),
+        Entry(id: "josie-qwen3-8b", name: "Josiefied Qwen 3 8B", maker: "Uncensored",
+              blurb: "Larger Qwen 3 that doesn't refuse.",
+              gb: 4.62, config: rxRepo("mlx-community/Josiefied-Qwen3-8B-abliterated-v1-4bit", stop: "<|im_end|>")),
+        Entry(id: "huihui-qwen3.5-9b", name: "Huihui Qwen 3.5 9B", maker: "Uncensored",
+              blurb: "The largest abliterated Qwen that fits a phone.",
+              gb: 5.06, config: rxRepo("PewterZz/Qwen3.5-9B-abliterated-MLX-4bit", stop: "<|im_end|>")),
+        Entry(id: "qwen3.8-9b-heretic", name: "Qwen 3.8 9B Heretic", maker: "Uncensored",
+              blurb: "Newest Qwen generation, uncensored.",
+              gb: 5.56, config: rxRepo("Foresee/Qwen3.8-9B-heretic-uncensored-4bit-MTPLX", stop: "<|im_end|>")),
 
         // ---- OpenAI ----
         Entry(id: "gpt-oss-20b", name: "gpt-oss 20B", maker: "OpenAI",
@@ -358,6 +473,17 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
 
     private var loaded: (id: String, container: ModelContainer)?
     private var task: Task<Void, Never>?
+    /// ⚠️ THE MODEL'S MEMORY OF THE CONVERSATION, KEPT BETWEEN TURNS. Until
+    /// build 25 every message built a fresh ChatSession, so the whole
+    /// transcript was re-read from the top before the first token of every
+    /// reply — seconds of dead air that grew with the chat. A ChatSession
+    /// keeps its KV cache across streamResponse calls; one per conversation,
+    /// and a follow-up starts almost at once. It is dropped the moment it
+    /// could be wrong: another conversation, another model, other
+    /// instructions, a cancelled reply (its history would hold half an
+    /// answer), or the JS side saying `reset` because the transcript was
+    /// edited. Rebuilding it costs exactly what every turn used to cost.
+    private var chat: (conversation: String, modelId: String, instructions: String, session: ChatSession)?
 
     // MARK: - catalog
 
@@ -428,29 +554,165 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         }.resume()
     }
 
-    /// The built-in array with the published one applied over it.
-    private var effectiveCatalog: [Entry] {
-        guard let published, !published.isEmpty else { return catalog }
-        let onDisk = Set(catalog.filter { isOnDisk($0) }.map(\.id))
-        var rows: [Entry] = published.map { r in
-            Entry(id: r.id, name: r.name, maker: r.maker, blurb: r.blurb, gb: r.gb,
-                  config: rxRepo(r.repo, stop: r.stop), vision: r.vision, video: r.video)
+    // MARK: - models the person found on Hugging Face
+
+    /// Rows the person added from the Hugging Face search, in the same shape
+    /// as a published row, kept in Application Support so they survive a
+    /// relaunch. They ride through the same list / download / remove paths as
+    /// the catalogue: an Entry is an Entry. Tony: "let you download and install
+    /// the model into radiant."
+    private var customURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("radiant-custom-models.json")
+    }
+    /// ⚠️ BEHIND A LOCK, like `jobs`. Capacitor runs plugin calls off the main
+    /// thread and can run two at once: adding a model from search while the app
+    /// comes back to the front (which lists models) read and wrote this array
+    /// at the same moment — a lost entry, or a crash on exclusive access.
+    private let customLock = NSLock()
+    private lazy var _custom: [RemoteCatalog.Row] = {
+        guard let data = try? Data(contentsOf: customURL),
+              let rows = try? JSONDecoder().decode([RemoteCatalog.Row].self, from: data) else { return [] }
+        return rows
+    }()
+    private var custom: [RemoteCatalog.Row] {
+        customLock.lock(); defer { customLock.unlock() }
+        return _custom
+    }
+    /// Change the list and save it as one step, so two changes cannot interleave.
+    private func withCustom<T>(_ body: (inout [RemoteCatalog.Row]) -> T) -> T {
+        customLock.lock(); defer { customLock.unlock() }
+        return body(&_custom)
+    }
+    /// Persist the person's own finds. Returns false if it could not.
+    ///
+    /// ⚠️ APPLICATION SUPPORT DOES NOT EXIST ON iOS UNTIL YOU MAKE IT, and this
+    /// wrote into it with `try?`, so the write failed and said nothing. The
+    /// model survived in memory for that session — Remove appeared, the
+    /// download ran, the weights landed — and then vanished on the next launch
+    /// with its gigabytes orphaned in Caches. Read from a real phone:
+    /// Library held Caches, Cookies, HTTPStorages, Preferences, Saved and
+    /// SplashBoard, and no Application Support at all. Tony: "it says it
+    /// downloaded but it does not show up in the list of models installed",
+    /// then "did you remove bonsai from my phone?" — nothing was removed; it
+    /// was never saved.
+    @discardableResult
+    private func saveCustom(_ rows: [RemoteCatalog.Row]) -> Bool {
+        let dir = customURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(rows)
+            try data.write(to: customURL, options: .atomic)
+            return true
+        } catch {
+            NSLog("[Radiant] could not save custom models to \(customURL.path): \(error)")
+            return false
         }
-        let publishedIDs = Set(published.map(\.id))
-        rows += catalog.filter { !publishedIDs.contains($0.id) && onDisk.contains($0.id) }
+    }
+    private func customEntries() -> [Entry] {
+        custom.map { r in
+            Entry(id: r.id, name: r.name, maker: r.maker, blurb: r.blurb, gb: r.gb,
+                  config: rxRepo(r.repo, stop: r.stop), vision: r.vision, video: r.video, thinks: r.thinks)
+        }
+    }
+
+    @objc func addCustom(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"), let name = call.getString("name"), let repo = call.getString("repo"),
+              !id.isEmpty, !name.isEmpty, repo.contains("/") else {
+            return call.reject("A custom model needs an id, a name and a repo like owner/name.")
+        }
+        let row = RemoteCatalog.Row(id: id, name: name, maker: call.getString("maker") ?? repo.components(separatedBy: "/")[0],
+                                    blurb: call.getString("blurb") ?? "", gb: call.getDouble("gb") ?? 0, repo: repo,
+                                    stop: call.getString("stop"), vision: call.getBool("vision") ?? false, video: false)
+        // ⚠️ AND IT MUST NOT CLAIM SUCCESS IT DID NOT HAVE. Resolving here
+        // regardless is what let a model download, work for one session and
+        // then disappear, with nothing anywhere saying why.
+        let saved = withCustom { list -> Bool in
+            list.removeAll { $0.id == id || $0.repo == repo }
+            list.append(row)
+            if saveCustom(list) { return true }
+            list.removeAll { $0.id == id }
+            return false
+        }
+        guard saved else {
+            return call.reject("The model could not be saved to this device, so it would disappear when Radiant restarts.")
+        }
+        call.resolve(["id": id])
+    }
+
+    @objc func removeCustom(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"), let row = custom.first(where: { $0.id == id }) else { return call.reject("Unknown custom model") }
+        if loaded?.id == id { loaded = nil }
+        if let dir = cacheDir(for: row.repo) { try? FileManager.default.removeItem(at: dir) }
+        forget(id)
+        withCustom { list in
+            list.removeAll { $0.id == id }
+            saveCustom(list)
+        }
+        call.resolve()
+    }
+
+    /// The built-in array with the published one applied over it, then the
+    /// person's own finds.
+    private var effectiveCatalog: [Entry] {
+        var rows: [Entry]
+        if let published, !published.isEmpty {
+            let onDisk = Set(catalog.filter { isOnDisk($0) }.map(\.id))
+            rows = published.map { r in
+                Entry(id: r.id, name: r.name, maker: r.maker, blurb: r.blurb, gb: r.gb,
+                      config: rxRepo(r.repo, stop: r.stop), vision: r.vision, video: r.video, thinks: r.thinks)
+            }
+            let publishedIDs = Set(published.map(\.id))
+            rows += catalog.filter { !publishedIDs.contains($0.id) && onDisk.contains($0.id) }
+        } else {
+            rows = catalog
+        }
+        let ids = Set(rows.map(\.id))
+        rows += customEntries().filter { !ids.contains($0.id) }
         return rows
     }
 
     @objc func list(_ call: CAPPluginCall) {
+        let customIDs = Set(custom.map(\.id))
         call.resolve(["models": effectiveCatalog.map { [
             "id": $0.id, "name": $0.name, "maker": $0.maker, "blurb": $0.blurb,
             "sizeGB": $0.gb, "downloaded": isOnDisk($0),
-            "vision": $0.vision, "video": $0.video
+            "vision": $0.vision, "video": $0.video, "thinks": $0.thinks,
+            "custom": customIDs.contains($0.id), "repo": $0.config.name
         ] }])
     }
 
     @objc func downloaded(_ call: CAPPluginCall) {
         call.resolve(["ids": effectiveCatalog.filter { isOnDisk($0) }.map(\.id)])
+    }
+
+    /// Why a model is, or is not, considered installed.
+    ///
+    /// ⚠️ BECAUSE GUESSING COST A DAY. A model downloaded from Hugging Face
+    /// reported success and then did not appear as installed, and the three
+    /// things that decide it — the receipt, the bytes actually in the cache,
+    /// and the folder they are expected in — are all invisible from the JS
+    /// side, so the only way to tell which one was wrong was to reason about
+    /// it. This returns the three numbers instead.
+    @objc func diagnose(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"),
+              let entry = effectiveCatalog.first(where: { $0.id == id }) else {
+            return call.reject("Unknown model id")
+        }
+        let repo = entry.config.name
+        let expected = Int64(entry.gb * 1_000_000_000)
+        let bytes = bytesInCache(for: repo)
+        call.resolve([
+            "id": id,
+            "repo": repo,
+            "folder": DownloadMath.cacheFolderName(for: repo),
+            "cacheDir": cacheDir(for: repo)?.path ?? "",
+            "hasReceipt": downloadedIds().contains(id),
+            "bytesOnDisk": bytes,
+            "expectedBytes": expected,
+            "onDisk": isOnDisk(entry),
+            "custom": custom.contains(where: { $0.id == id })
+        ])
     }
 
     /// Which models are on the device.
@@ -557,9 +819,15 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         guard let entry = effectiveCatalog.first(where: { $0.id == call.getString("id") }) else {
             return call.reject("Unknown model")
         }
+        beginDownload(entry, resolve: { call.resolve($0) }, reject: { call.reject($0) })
+    }
+
+    /// The download itself, for the web (download()) and the native Models
+    /// screen (startDownload()). Progress goes out as the same events to both.
+    private func beginDownload(_ entry: Entry, resolve: @escaping ([String: Any]) -> Void, reject: @escaping (String) -> Void) {
         let id = entry.id
         // A second tap must not start a second download of the same weights.
-        if job(id) != nil { return call.resolve(["id": id, "alreadyRunning": true]) }
+        if job(id) != nil { return resolve(["id": id, "alreadyRunning": true]) }
         let task = Task {
             // The progress overload's handler is @Sendable, so it cannot touch
             // the plugin — that is what blocked real percentages. It can hold an
@@ -692,7 +960,7 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
                 self.setJob(id, nil)
                 self.markDownloaded(id)
                 self.notifyListeners("downloadDone", data: ["id": id])
-                call.resolve(["id": id])
+                resolve(["id": id])
             } catch {
                 feed.finish()
                 poller.cancel()
@@ -707,12 +975,12 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
                     || Task.isCancelled
                 if cancelled {
                     self.notifyListeners("downloadCancelled", data: ["id": id])
-                    call.resolve(["id": id, "cancelled": true])
+                    resolve(["id": id, "cancelled": true])
                 } else {
                     self.notifyListeners("downloadFailed", data: [
-                        "id": id, "message": error.localizedDescription
+                        "id": id, "message": Self.downloadError(error)
                     ])
-                    call.reject("Download failed: \(error.localizedDescription)")
+                    reject("Download failed: \(Self.downloadError(error))")
                 }
             }
         }
@@ -752,6 +1020,126 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         call.resolve()
     }
 
+    // MARK: - for the native screens
+
+    /// Native screens hear the same events the web does (download progress,
+    /// done, failed…). Every notifyListeners call is forwarded here as well.
+    private var observers: [UUID: (String, [String: Any]) -> Void] = [:]
+
+    @discardableResult
+    func observe(_ fn: @escaping (String, [String: Any]) -> Void) -> UUID {
+        let id = UUID(); observers[id] = fn; return id
+    }
+    func unobserve(_ id: UUID) { observers.removeValue(forKey: id) }
+
+    override public func notifyListeners(_ eventName: String, data: [String: Any]?) {
+        super.notifyListeners(eventName, data: data)
+        let fns = Array(observers.values), d = data ?? [:]
+        DispatchQueue.main.async { for fn in fns { fn(eventName, d) } }
+    }
+
+    struct CatalogRow: Identifiable {
+        let id: String, name: String, maker: String, blurb: String, gb: Double
+        let vision: Bool, video: Bool, thinks: Bool, downloaded: Bool, custom: Bool, repo: String
+    }
+
+    /// The whole list, as list() gives the web.
+    func catalogRows() -> [CatalogRow] {
+        let customIDs = Set(custom.map(\.id))
+        return effectiveCatalog.map {
+            CatalogRow(id: $0.id, name: $0.name, maker: $0.maker, blurb: $0.blurb, gb: $0.gb, vision: $0.vision,
+                       video: $0.video, thinks: $0.thinks, downloaded: isOnDisk($0), custom: customIDs.contains($0.id),
+                       repo: $0.config.name)
+        }
+    }
+
+    func startDownload(_ id: String) {
+        guard let entry = effectiveCatalog.first(where: { $0.id == id }) else { return }
+        beginDownload(entry, resolve: { _ in }, reject: { _ in })
+    }
+
+    /// Add a Hugging Face find to the list, as addCustom does; nil means it
+    /// could not be saved and would vanish on restart (so say so).
+    func addCustomModel(_ row: RemoteCatalog.Row) -> String? {
+        let saved = withCustom { list -> Bool in
+            list.removeAll { $0.id == row.id || $0.repo == row.repo }
+            list.append(row)
+            if saveCustom(list) { return true }
+            list.removeAll { $0.id == row.id }
+            return false
+        }
+        return saved ? row.id : nil
+    }
+
+    func removeCustomModel(_ id: String) {
+        guard let row = custom.first(where: { $0.id == id }) else { return }
+        if loaded?.id == id { loaded = nil }
+        if let dir = cacheDir(for: row.repo) { try? FileManager.default.removeItem(at: dir) }
+        forget(id)
+        withCustom { list in list.removeAll { $0.id == id }; saveCustom(list) }
+    }
+
+    /// Hugging Face's library describes a refused request as "HTTPClientError
+    /// error 1", which tells a person nothing. Say what the server said.
+    static func downloadError(_ error: Error) -> String {
+        guard case HTTPClientError.responseError(let response, _) = error else { return error.localizedDescription }
+        switch response.statusCode {
+        case 401, 403, 404: return "Hugging Face no longer offers this model (it was removed, made private, or needs a sign-in)."
+        case 429: return "Hugging Face is limiting downloads right now. Try again in a few minutes."
+        default: return "Hugging Face answered \(response.statusCode). Try again later."
+        }
+    }
+
+    /// Is this id in the list at all? startDownload does nothing for one that is not.
+    func knows(_ id: String) -> Bool { effectiveCatalog.contains { $0.id == id } }
+
+    /// diagnose(), for the native Models screen: after downloadDone, is it really there?
+    func downloadCheck(_ id: String) -> (onDisk: Bool, hasReceipt: Bool, bytes: Int64, expected: Int64, folder: String)? {
+        guard let entry = effectiveCatalog.first(where: { $0.id == id }) else { return nil }
+        let repo = entry.config.name
+        return (isOnDisk(entry), downloadedIds().contains(id), bytesInCache(for: repo),
+                Int64(entry.gb * 1_000_000_000), DownloadMath.cacheFolderName(for: repo))
+    }
+
+    /// deviceInfo(), for the native Models screen's specs panel.
+    static func deviceSummary() -> (name: String, cores: Int, os: String, ramTotal: Double, ramAvailable: Double) {
+        var sys = utsname()
+        uname(&sys)
+        let machine = withUnsafePointer(to: &sys.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(validatingUTF8: $0) ?? "" }
+        }
+        let p = ProcessInfo.processInfo
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        return (marketingNames[machine] ?? (pad ? "iPad" : "iPhone"), p.activeProcessorCount,
+                UIDevice.current.systemVersion, Double(p.physicalMemory), Double(rxMemoryLimit()))
+    }
+
+    func stopDownload(_ id: String) { job(id)?.cancel() }
+    func isDownloading(_ id: String) -> Bool { job(id) != nil }
+
+    func removeModel(_ id: String) {
+        guard let entry = effectiveCatalog.first(where: { $0.id == id }) else { return }
+        if loaded?.id == entry.id { loaded = nil }
+        if let dir = cacheDir(for: entry.config.name) { try? FileManager.default.removeItem(at: dir) }
+        forget(entry.id)
+    }
+
+    /// What iOS lets this app use, in bytes — the fit labels' budget.
+    func memoryBudget() -> Double { Double(rxMemoryLimit()) }
+
+    /// Free and total bytes on the device, as Settings shows them.
+    func disk() -> (free: Int64, total: Int64) {
+        let url = URL(fileURLWithPath: NSHomeDirectory())
+        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
+        return (v?.volumeAvailableCapacityForImportantUsage ?? 0, Int64(v?.volumeTotalCapacity ?? 0))
+    }
+
+    /// Bytes on disk for one model, for the storage bar.
+    func bytesOnDisk(_ id: String) -> Int64 {
+        guard let e = effectiveCatalog.first(where: { $0.id == id }) else { return 0 }
+        return bytesInCache(for: e.config.name)
+    }
+
     // MARK: - generation
 
     @objc func generate(_ call: CAPPluginCall) {
@@ -769,25 +1157,17 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
            let data = Data(base64Encoded: b64), let ci = CIImage(data: data) {
             images = [.ciImage(ci)]
         }
+        let conversation = call.getString("conversation") ?? ""
+        let instructions = call.getString("instructions") ?? ""
+        let reset = call.getBool("reset") ?? true
         task?.cancel()
         task = Task {
             do {
-                let container: ModelContainer
-                if let l = loaded, l.id == entry.id {
-                    container = l.container
-                } else {
-                    // loading evicts the previous model: two multi-GB models
-                    // will not fit in a phone's memory at once
-                    loaded = nil
-                    container = try await #huggingFaceLoadModelContainer(configuration: entry.config)
-                    loaded = (entry.id, container)
-                }
-                let session = ChatSession(container)
-                for try await chunk in session.streamResponse(to: prompt, images: images) {
-                    if Task.isCancelled { break }
+                let r = try await runTurn(entry: entry, prompt: prompt, images: images, conversation: conversation,
+                                          instructions: instructions, reset: reset) { chunk in
                     self.notifyListeners("token", data: ["id": entry.id, "text": chunk])
                 }
-                self.notifyListeners("done", data: ["id": entry.id])
+                self.notifyListeners("done", data: ["id": entry.id, "firstTokenMs": r.firstTokenMs, "reused": r.reused])
                 call.resolve()
             } catch {
                 self.notifyListeners("failed", data: ["message": error.localizedDescription])
@@ -796,8 +1176,97 @@ public class LocalModels: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// One reply from an on-device model: the model slot, session reuse and
+    /// cancellation that generate() and the native screens (NativePreview.swift)
+    /// share, so both drive ONE loaded model — two multi-GB models will not fit
+    /// in a phone's memory at once.
+    private func runTurn(entry: Entry, prompt: String, images: [UserInput.Image], conversation: String,
+                         instructions: String, reset: Bool,
+                         onToken: @escaping (String) -> Void) async throws -> (firstTokenMs: Int, reused: Bool) {
+        do {
+            let container: ModelContainer
+            if let l = loaded, l.id == entry.id {
+                container = l.container
+            } else {
+                // loading evicts the previous model
+                loaded = nil
+                chat = nil
+                container = try await #huggingFaceLoadModelContainer(configuration: entry.config)
+                loaded = (entry.id, container)
+            }
+            let session: ChatSession
+            let reused: Bool
+            if !reset, let c = chat, c.conversation == conversation, c.modelId == entry.id, c.instructions == instructions {
+                session = c.session; reused = true
+            } else {
+                // ⚠️ NO THINKING OUT LOUD. Qwen 3's chat template writes a
+                // <think> block before every answer unless told not to,
+                // and on a phone that is a wall of deliberation scrolling
+                // past before the reply. Tony, build 25: "tons of internal
+                // thinking. not good." Templates that know the flag honour
+                // it; the rest ignore it, and the chat folds any <think>
+                // block that still arrives (DeepSeek R1 always thinks).
+                session = ChatSession(container, instructions: instructions.isEmpty ? nil : instructions,
+                                      additionalContext: ["enable_thinking": false])
+                chat = (conversation, entry.id, instructions, session)
+                reused = false
+            }
+            let started = Date()
+            var first: TimeInterval?
+            var cancelled = false
+            for try await chunk in session.streamResponse(to: prompt, images: images) {
+                if Task.isCancelled { cancelled = true; break }
+                if first == nil { first = Date().timeIntervalSince(started) }
+                onToken(chunk)
+            }
+            if cancelled { chat = nil }   // half an answer in its history is not a memory worth keeping
+            let ms = Int(((first ?? Date().timeIntervalSince(started)) * 1000).rounded())
+            print("[gen] first token after \(ms) ms · prompt \(prompt.count) chars · session \(reused ? "reused" : "fresh")")
+            return (ms, reused)
+        } catch {
+            chat = nil
+            throw error
+        }
+    }
+
+    // MARK: - for the native screens (NativePreview.swift)
+
+    struct OnDevice { let id: String, name: String, maker: String, thinks: Bool; var vision = false }
+
+    /// The on-device models that are downloaded and ready.
+    func downloadedOnDevice() -> [OnDevice] {
+        effectiveCatalog.filter { isOnDisk($0) }.map { OnDevice(id: $0.id, name: $0.name, maker: $0.maker, thinks: $0.thinks, vision: $0.vision) }
+    }
+
+    /// Stream one reply. Starting a new one cancels the one in flight, exactly
+    /// as generate() does — the web chat and the native one share this slot.
+    func startTurn(modelId: String, prompt: String, conversation: String, reset: Bool,
+                   instructions: String = "", imageJPEG: Data? = nil,
+                   onToken: @escaping (String) -> Void, onEnd: @escaping (Error?) -> Void) {
+        guard let entry = effectiveCatalog.first(where: { $0.id == modelId }) else {
+            onEnd(NSError(domain: "Radiant", code: 1, userInfo: [NSLocalizedDescriptionKey: "That model is not on this phone."]))
+            return
+        }
+        task?.cancel()
+        task = Task {
+            do {
+                // a picture reaches only a model that can see (see generate())
+                var images: [UserInput.Image] = []
+                if entry.vision, let imageJPEG, let ci = CIImage(data: imageJPEG) { images = [.ciImage(ci)] }
+                _ = try await runTurn(entry: entry, prompt: prompt, images: images, conversation: conversation,
+                                      instructions: instructions, reset: reset, onToken: onToken)
+                onEnd(nil)
+            } catch {
+                onEnd(error)
+            }
+        }
+    }
+
+    func stopTurn() { task?.cancel(); task = nil; chat = nil }
+
     @objc func stop(_ call: CAPPluginCall) {
         task?.cancel(); task = nil
+        chat = nil
         call.resolve()
     }
 

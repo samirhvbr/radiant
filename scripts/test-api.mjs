@@ -398,7 +398,7 @@ for (const r of results) console.log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.det
   // Raising max_tokens matters: the budget and the reply share it.
   ok(/max_tokens = 8192 \+ THINK_BUDGET/.test(prov), 'the reply still has room beside the budget')
   // A wrong slider position must not end a turn.
-  ok(/args\.effort = 'auto'/.test(prov), 'an unsupported level degrades instead of failing')
+  ok(/\n\s+effort = 'auto'\n/.test(prov) && /noEffort\.add/.test(prov), 'an unsupported level degrades instead of failing — on the variable every round rebuilds from, and remembered')
 
   const idx = pfs.readFileSync('server/index.js', 'utf8')
   ok(/'effort'/.test(idx), 'the level is per chat and saved')
@@ -407,7 +407,8 @@ for (const r of results) console.log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.det
   ok(/'provider', 'effort'/.test(cfg), 'a running turn cannot clobber it')
 
   const chat = pfs.readFileSync('src/components/Chat.jsx', 'utf8')
-  ok(/EFFORT_STOPS/.test(chat) && /think-rail/.test(chat), 'there is a four-stop rail')
+  const bar = pfs.readFileSync('src/components/ComposerBar.jsx', 'utf8')   // the rail moved here with the composer bar
+  ok(/EFFORT_STOPS/.test(bar) && /think-rail/.test(bar), 'there is a four-stop rail')
   // ⚠️ IT LIVES WITH THE MODEL. The level is a property of the model you just
   // picked, and it sat at the far end of the composer's pill row, four controls
   // away from it. Tony: "thinking should be under the model selector."
@@ -416,7 +417,7 @@ for (const r of results) console.log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.det
   // different lengths — "Auto" against "Medium" — so it sat off-centre on Low and
   // clipped Medium. Tony: "you didnt fix the spacing of low medium and high text
   // in the thinking window."
-  ok(/setBox\(\{ left: el\.offsetLeft, width: el\.offsetWidth \}\)/.test(chat), 'the pill measures the active stop')
+  ok(/setBox\(\{ left: el\.offsetLeft, width: el\.offsetWidth \}\)/.test(bar), 'the pill measures the active stop')
   {
     const railCss = pfs.readFileSync('src/styles.css', 'utf8')
     ok(!/width: calc\(\(100% - 4px\) \/ 4\)/.test(railCss), 'and is not a fixed quarter of the rail')
@@ -527,16 +528,31 @@ for (const r of results) console.log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.det
   ok(/\.pill-toggle:hover \{[^}]*border-color: var\(--border\)/s.test(css), 'the chip is earned by hover')
   // Open counts as touched: the trigger keeps its chip while the panel is up.
   ok(/\.model-btn\[aria-expanded='true'\]/.test(css), 'and by being open')
-  // ⚠️ A filled chip on every enabled toggle is what made the row shout. Colour
-  // says on — and the word beside it already reads "on", so the state survives for
-  // anyone who cannot see colour.
-  ok(/\.pill-toggle\.on \{[^}]*background: none/s.test(css), 'on is said in colour, not in chrome')
+  // ⚠️ THIS SAID "background: none" FOR A RULE THAT HAS HAD A FILL SINCE 0.8.8,
+  // and nobody noticed because this file is not in test-all.sh. When the toggles
+  // became icons the word "on" left the screen, so colour would have been the
+  // only carrier of the state — on is a fill AND a border now, a difference in
+  // shape, small enough at icon size not to bring the shouting row back. Open
+  // (hovered), the word is back and the fill goes, which the assertions below
+  // pin. Restated to what the CSS actually does and why.
+  ok(/\.pill-toggle\.on \{[^}]*background: var\(--accent-wash\)/s.test(css), 'at icon size, on is a fill as well as a colour')
+  ok(/\.pill-toggle\.on \{[^}]*border-color: var\(--accent-dim\)/s.test(css), 'and a border — shape, for anyone who cannot see the hue')
   // ⚠️ AND SO IS THE WARNING STATE. I changed .pill-toggle and .pill-toggle.on and
   // missed .warn, so "allow all" sat in a red chip among plain labels and read as
   // the only real button in the row. Tony: "why does allow all appear in a bubble
   // but not hte other options".
-  ok(/\.pill-toggle\.warn \{[^}]*background: none/s.test(css), 'allow all is text too')
+  ok(/\.pill-toggle\.warn \{[^}]*background: color-mix\(in oklab, var\(--danger\)/s.test(css), 'allow all is a fill in the danger colour, like on is in the accent — the same shape, a different hue')
   ok(/\.pill-toggle\.warn:hover/.test(css), 'and earns its chip the same way')
+  // ⚠️ OPEN, THE WORDS ARE PLAIN TEXT. The expanded label was drawn in the state
+  // colour on the state fill — accent on accent-wash — and in the sage theme
+  // those are two shades of one green. Tony: "the button text is unreadable
+  // here." The word says on/off while it is open, so the colour is not needed.
+  ok(/\.pill-toggle\.on:hover[^{]*\{[^}]*color: var\(--text\)/s.test(css), 'an open "on" button writes its label in plain text')
+  ok(/\.pill-toggle\.on:hover[^{]*\{[^}]*background: var\(--bg-hover\)/s.test(css), 'on the plain hover surface')
+  ok(/\.attach-btn:has\(\.pill-label\):hover[^{]*\{[^}]*color: var\(--text\)/s.test(css), 'and so does the open dictate button')
+  ok(/\.composer-tools \.pill-toggle[^{]*\{[^}]*transition: padding/s.test(css), 'the width animates, so the neighbours slide rather than snap')
+  ok(/\.attach-btn:has\(\.pill-label\) \{[^}]*font-size: 12px; font-weight: 500/s.test(css), 'every labelled attach button — Dictate, Talk — sets its word at the pill size, not the icon size')
+  ok(!/\.attach-btn\.is-dictate \{[^}]*font-size/s.test(css) && !/\.attach-btn\.is-voice \{[^}]*font-size/s.test(css), 'and no single one of them carries its own font size to drift from the others')
 
   // ⚠️ A CLASS MUST BE NAMED FOR WHAT IT DOES. Design Mode's busy state was called
   // `listening` and pulsed with a keyframe named `mic-pulse`, left over from a
@@ -547,7 +563,7 @@ for (const r of results) console.log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.det
     ok(!/\.attach-btn\.listening|mic-pulse/.test(cssCode), 'no mic names for a thing that is not a mic')
   }
   ok(/\.attach-btn\.is-capturing/.test(css), 'the design capture state says so')
-  ok(/designBusy \? ' is-capturing'/.test(chat), 'and the markup uses that name')
+  ok(/designBusy=\{designBusy\}/.test(chat) && /disabled=\{designBusy\}/.test(bar), 'and the Design item is disabled while it captures (it lives in the + menu now)')
   // Capturing an element is not dangerous, and --danger is spoken for by "allow all".
   ok(/\.attach-btn\.is-capturing \{[^}]*var\(--accent\)/s.test(css), 'and it is not coloured as a danger')
 
@@ -564,7 +580,8 @@ for (const r of results) console.log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.det
     // -1 sorts before everything, which passed a deleted guard once already today.
     const push = prov2.indexOf("session.messages.push(assistant)")
     const wrap = prov2.indexOf("if (ev.type === 'notice' && ev.text)")
-    const firstNotice = prov2.indexOf("emit({ type: 'notice'")
+    // from runTurn on: helpers above it emit through the emit they are handed
+    const firstNotice = prov2.indexOf("emit({ type: 'notice'", prov2.indexOf('export async function runTurn'))
     ok(push !== -1 && wrap !== -1 && firstNotice !== -1 && push < wrap && wrap < firstNotice,
        'and the wrapper is in place before the first notice is emitted')
   }

@@ -1,37 +1,32 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, streamChat } from './api.js'
 import { applyTheme } from './theme.js'
 import { notifyAway, turnBody } from './notify.js'
+import { VoiceSession } from './voice.js'
+// ⚠️ TWO VOICES, ONE INTERFACE. GeminiVoiceSession takes the same options and
+// exposes the same methods as VoiceSession, so everything below this line is
+// provider-agnostic — which is why adding Gemini was a setting rather than a
+// rewrite of the call handling.
+import { GeminiVoiceSession } from './voice-gemini.js'
+import { spokenFrom, progressLine } from '../server/voice-text.js'
 import Sidebar from './components/Sidebar.jsx'
 import WhatsNew from './components/WhatsNew.jsx'
 import Chat, { GroupPicker } from './components/Chat.jsx'
+import SessionTabs from './components/SessionTabs.jsx'
 import RightPanel from './components/RightPanel.jsx'
 import Settings from './components/Settings.jsx'
 import TaskBoard from './components/TaskBoard.jsx'
 import LoopBoard from './components/LoopBoard.jsx'
 import GraphBoard from './components/GraphBoard.jsx'
+import Whiteboard from './components/Whiteboard.jsx'
 import MotionBackground from './components/MotionBackground.jsx'
 import CommandPalette from './components/CommandPalette.jsx'
 import ComparePanel from './components/ComparePanel.jsx'
 import ConnectGate from './components/ConnectGate.jsx'
 
-// ── the phone ───────────────────────────────────────────────────────────────
-// Radiant on iPhone is a different app: the model lives on the phone, and the
-// UI for that is src/mobile, which shares no styling with the desktop build.
-// The check is a module-level constant, so the desktop render path below is
-// identical to what it was — and because the import is lazy, mobile.css and the
-// whole src/mobile tree stay out of the Mac bundle's entry chunk.
-const NATIVE = typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.() === true
-const Phone = NATIVE ? React.lazy(() => import('./mobile/Phone.jsx')) : null
-
+// The iPhone app is native SwiftUI (apps/ios/ios/App/App/Native); this web
+// app is the Mac's only.
 export default function App () {
-  if (NATIVE) {
-    return (
-      <React.Suspense fallback={null}>
-        <Phone />
-      </React.Suspense>
-    )
-  }
   return <DesktopApp />
 }
 
@@ -42,13 +37,45 @@ function DesktopApp () {
   const [projects, setProjects] = useState([])
   const [projectsError, setProjectsError] = useState(null)
   const [session, setSession] = useState(null) // full active session {id,...,messages}
-  const [live, setLive] = useState(null) // in-flight assistant message view {parts, thinking, streaming}
-  const [approval, setApproval] = useState(null) // {id, name, args}
+  // ⚠️ ONE LIVE VIEW PER CHAT, NOT ONE FOR THE WHOLE APP. This was a single
+  // object every chat rendered, while `streamingSessionRef` was a single id —
+  // so Radiant could only ever track ONE running turn. Start a second chat and
+  // three things happened at once: the first chat's events were dropped at the
+  // guard below and it appeared to stop dead for no reason; the second chat's
+  // thinking and output were painted into whichever chat was on screen; and the
+  // first turn never got its completion handling. Tony, with two chats going:
+  // "the readaloud extention chat just stopped for no reason", then "content
+  // about the radiant last30days chat is leaking into the readaloud chat".
+  // The turns themselves were always fine — the server keeps streaming and
+  // saves the transcript. It was only ever the view that was single-tenant.
+  const [liveMap, setLiveMap] = useState({})   // sessionId -> {parts, thinking, streaming}
+  const setLiveFor = (id, next) => setLiveMap(m => {
+    const cur = m[id] || null
+    const val = typeof next === 'function' ? next(cur) : next
+    if (val === cur) return m
+    if (val == null) { if (!(id in m)) return m; const { [id]: _drop, ...rest } = m; return rest }
+    return { ...m, [id]: val }
+  })
+  // ⚠️ KEYED BY CHAT, for the same reason as liveMap. A single `approval` meant a
+  // background turn could put its command-approval prompt in front of you while
+  // you were reading a different chat — and pressing Approve there ran THAT
+  // chat's command. Of everything the single-tenant view leaked, this was the
+  // one that could act on your machine rather than merely confuse.
+  const [approvalMap, setApprovalMap] = useState({})
+  const setApprovalFor = (id, v) => setApprovalMap(m => {
+    if (v == null) { if (!(id in m)) return m; const { [id]: _d, ...rest } = m; return rest }
+    return { ...m, [id]: v }
+  })
   const [groupPickerOpen, setGroupPickerOpen] = useState(false)
   const [skillSuggestion, setSkillSuggestion] = useState(null) // {id, name, description, rationale} — a drafted skill awaiting review
   const [activity, setActivity] = useState([]) // tool feed for right panel
   const [usage, setUsage] = useState(null)
   const [error, setError] = useState(null)
+  // A spoken conversation over the open chat — see src/voice.js. One at a time,
+  // tied to the chat it was started in; switching chats ends it.
+  const voiceRef = useRef(null)
+  const [voice, setVoice] = useState({ state: 'off', sessionId: null, rows: [], seconds: null })
+  const voiceQueueRef = useRef([])   // delegations that arrived while a turn was running
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState('providers')
   const [agentView, setAgentView] = useState(null) // 'library' deep-links the Agents pane into the template gallery
@@ -82,10 +109,29 @@ function DesktopApp () {
   // do. Hold the opening message until the session it belongs to is actually
   // the live one, then send.
   const [pendingPrompt, setPendingPrompt] = useState(null) // { sessionId, text, taskId }
+  const [composeDraft, setComposeDraft] = useState(null) // { sessionId, text, nonce } — put in the box, not sent
   const [todos, setTodos] = useState([]) // agent checklist for the active session
-  const [question, setQuestion] = useState(null) // { id, question, options } when the agent asks
+  const [questionMap, setQuestionMap] = useState({})
+  // chats whose turn finished while another chat was open — listed under "For you"
+  // until they are opened
+  const [finishedAway, setFinishedAway] = useState({})
+  // chats open as tabs: ids in the order they were opened, remembered across restarts
+  const [tabs, setTabs] = useState(() => { try { const t = JSON.parse(localStorage.getItem('radiant.tabs') || '[]'); return Array.isArray(t) ? t.filter(x => typeof x === 'string').slice(0, 12) : [] } catch { return [] } })
+  useEffect(() => { try { localStorage.setItem('radiant.tabs', JSON.stringify(tabs)) } catch { /* private window */ } }, [tabs])
+  useEffect(() => { const id = session?.id; if (id) setTabs(t => (t.includes(id) ? t : [...t, id].slice(-12))) }, [session?.id])
+  // a deleted chat leaves the strip; the list is only trusted once it has loaded
+  useEffect(() => { if (sessions.length) setTabs(t => { const live = new Set(sessions.map(s => s.id)); const n = t.filter(id => live.has(id)); return n.length === t.length ? t : n }) }, [sessions])
+  const setQuestionFor = (id, v) => setQuestionMap(m => {
+    if (v == null) { if (!(id in m)) return m; const { [id]: _d, ...rest } = m; return rest }
+    return { ...m, [id]: v }
+  })
+  // Only the chat you are looking at renders its own stream.
+  const live = session ? (liveMap[session.id] || null) : null
+  const approval = session ? (approvalMap[session.id] || null) : null
+  const question = session ? (questionMap[session.id] || null) : null
+
   const [stats, setStats] = useState(null) // cumulative session stats
-  const streamingSessionRef = useRef(null)
+  const streamingRef = useRef(new Set())   // every session with a turn in flight
 
   const refreshSessions = useCallback(() => api.listSessions().then(setSessions).catch(() => {}), [])
   // ⚠️ DO NOT SWALLOW THIS. It was `.catch(() => {})`, so when the Radiant you
@@ -174,6 +220,22 @@ function DesktopApp () {
 
   // A change made in the other window, the moment it happens rather than when
   // that window closes.
+  // ⚠️ ANOTHER MAC CAN CHANGE THE SETTINGS. The server reloads config.json
+  // when a foreign write lands and bumps `rev`; this window asks every so
+  // often and takes the new settings — so a theme picked on the Work MBP
+  // shows here without a relaunch, and this window never saves a stale copy
+  // over it. The interval is loose: iCloud itself takes seconds.
+  const configRevRef = useRef(null)
+  useEffect(() => {
+    const t = setInterval(() => {
+      api.getConfig().then(cfg => {
+        if (configRevRef.current !== null && cfg.rev !== configRevRef.current) { setConfig(cfg); applyTheme(cfg.settings) }
+        configRevRef.current = cfg.rev
+      }).catch(() => {})
+    }, 15_000)
+    return () => clearInterval(t)
+  }, [])
+
   useEffect(() => {
     if (!window.radiantNative?.onConfigChanged) return
     return window.radiantNative.onConfigChanged(() => {
@@ -193,11 +255,11 @@ function DesktopApp () {
   const openSession = async id => {
     const s = await api.getSession(id)
     setSession(s)
+    // opening a chat is reading it: it leaves the "For you" list
+    setFinishedAway(m => { if (!m[id]) return m; const { [id]: _, ...rest } = m; return rest })
     setTodos(s.todos || [])
     setStats(s.stats || null)
-    setQuestion(null)
     setError(null)
-    if (streamingSessionRef.current !== id) { setLive(null); setApproval(null) }
   }
 
   // ⚠️ TAKES EITHER SHAPE. Every existing caller passes a bare agentId string;
@@ -229,10 +291,7 @@ function DesktopApp () {
     const s = await api.createSession(body)
     setSession(s)
     setTodos([])
-    setQuestion(null)
     setStats(null)
-    setLive(null)
-    setApproval(null)
     setError(null)
     refreshSessions()
     // Returned so a caller can send straight into it — the Graph view opens a
@@ -260,7 +319,7 @@ function DesktopApp () {
       if (best) { body.provider = best.provider; body.model = best.id }
     }
     const s = await api.createSession(body)
-    setSession(s); setTodos([]); setQuestion(null); setStats(null); setLive(null); setApproval(null); setError(null); setNavOpen(false)
+    setSession(s); setTodos([]); setStats(null); setError(null); setNavOpen(false)
     refreshSessions()
   }
 
@@ -279,8 +338,9 @@ function DesktopApp () {
   const truncateSession = async index => {
     if (!session) return
     const s = await api.truncateSession(session.id, index)
-    setSession(s); setLive(null); setApproval(null); setStats(s.stats || null); setTodos(s.todos || []); setError(null)
-    streamingSessionRef.current = null
+    setSession(s); setLiveFor(s.id, null); setApprovalFor(s.id, null); setStats(s.stats || null); setTodos(s.todos || []); setError(null)
+    setFinishedAway(m => { if (!m[s.id]) return m; const { [s.id]: _, ...rest } = m; return rest })
+    streamingRef.current.delete(session.id)
     refreshSessions()
     return s
   }
@@ -455,10 +515,18 @@ function DesktopApp () {
 
   const send = async content => {
     if (!session || live?.streaming) return
-    // content is { text, attachments } from the composer
+    // content is { text, attachments } from the composer — or, from a voice
+    // session, { text, voice: <delegation id> }: the same turn, spoken in.
     const text = typeof content === 'string' ? content : content.text
     const attachments = (typeof content === 'object' && content.attachments) || []
     const skillIds = (typeof content === 'object' && content.skillIds) || []
+    const delegationId = (typeof content === 'object' && content.voice) || null
+    const vs = delegationId && voiceRef.current && voiceRef.current.sessionId === session.id ? voiceRef.current : null
+    // The message's own name, so the server can tell a second copy of it from
+    // a new message. A voice delegation already has one — the same request
+    // handed over twice keeps it.
+    const messageId = (typeof content === 'object' && content.id) || (delegationId ? `voice-${delegationId}` : (crypto.randomUUID?.() || `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`))
+    let lastProgressAt = 0
     let target = session
     if (!target.provider || !target.model) {
       setError('Pick a model first (top right).')
@@ -467,10 +535,10 @@ function DesktopApp () {
     setError(null)
     setUsage(null)
     const sessionId = target.id
-    streamingSessionRef.current = sessionId
+    streamingRef.current.add(sessionId)
     setSession(prev => ({ ...prev, messages: [...prev.messages, { role: 'user', text, attachments }] }))
     const liveMsg = { parts: [], thinking: '', thinkingActive: false, thinkingSecs: 0, streaming: true, startedAt: Date.now(), lastEventAt: Date.now() }
-    setLive({ ...liveMsg })
+    setLiveFor(sessionId, { ...liveMsg })
 
     // ⚠️ A STREAM CAN END WITHOUT ENDING THE TURN. The server aborts the turn when
     // the response closes and then deliberately emits NO error — correct, because
@@ -480,6 +548,15 @@ function DesktopApp () {
     // "this is the 'dropping chat' bug i was talking about... chat box is not
     // blinking, no working or thinking notice, nothing."
     let sawEnd = false
+    // Did the turn ever actually begin? A send can be refused before a single
+    // event (a turn already running on this chat → 409, a dropped POST). When
+    // that happens the message you just typed must NOT silently vanish: the
+    // cleanup below refetches the saved session, which never had it, and the
+    // typed text disappears with only a banner left behind. Tony: "the command
+    // i entered is disappearing in the chat itself." So on a never-started
+    // send, keep the optimistic message and say why instead of wiping it.
+    let started = false
+    let wasDuplicate = false
     let chatTitle = target.title || 'Radiant'
     const endThinking = () => {
       if (liveMsg.thinkingActive) {
@@ -501,7 +578,8 @@ function DesktopApp () {
         // after the guard meant switching chats mid-turn made every turn look like
         // a dropped connection.
         if (ev.type === 'done' || ev.type === 'closed') sawEnd = true
-        if (streamingSessionRef.current !== sessionId) return
+        started = true
+        if (!streamingRef.current.has(sessionId)) return
         // ⚠️ EVERY EVENT IS STAMPED so the status strip can tell "thinking" from
         // "stuck". Without it the only honest thing it could say was "working",
         // with equal confidence whether or not anything was still happening.
@@ -515,6 +593,9 @@ function DesktopApp () {
             break
           case 'tool_start':
             endThinking()
+            // Quiet progress for the voice, at most every few seconds, so a
+            // person who asks "where are you with it?" gets a real answer.
+            if (vs && Date.now() - lastProgressAt > 4000) { lastProgressAt = Date.now(); vs.thinking(progressLine(ev.name, ev.args), delegationId) }
             if (ev.name === 'todo_write') break // rendered as the checklist, not a chip
             if (ev.name === 'show_widget') { liveMsg.parts.push({ type: 'tool', id: ev.id, name: 'show_widget', widget: ev.args, hidden: true }); break } // rendered as a rich widget
             liveMsg.parts.push({ type: 'tool', id: ev.id, name: ev.name, args: ev.args, pending: true })
@@ -527,24 +608,27 @@ function DesktopApp () {
             break
           case 'tool_result': {
             const t = liveMsg.parts.find(p => p.type === 'tool' && p.id === ev.id)
-            if (t) { t.result = ev.result; t.pending = false; t.denied = ev.denied }
+            if (t) { t.result = ev.result; t.pending = false; t.denied = ev.denied; if (ev.subagents) t.subagents = ev.subagents }
             setActivity(a => a.map(x => x.id === ev.id ? { ...x, result: ev.result, denied: ev.denied } : x))
-            setApproval(null)
+            setApprovalFor(sessionId, null)
             break
           }
           // ⚠️ THESE TWO STOP THE TURN DEAD UNTIL YOU ANSWER. A turn waiting on an
           // approval looks exactly like a turn still working, from anywhere but
           // this window, and it will wait forever.
           case 'approval_request':
-            setApproval({ id: ev.id, name: ev.name, args: ev.args })
+            setApprovalFor(sessionId, { id: ev.id, name: ev.name, args: ev.args, reason: ev.reason })
             notifyAway({ sessionId, title: chatTitle, body: `Waiting for you: approve ${ev.name}?` })
+            // Approvals stay in the app — the voice says so rather than deciding.
+            if (vs) vs.commentary(`I need your approval in the app before I run ${ev.name.replace(/_/g, ' ')}.`, delegationId)
             break
           case 'question_request':
-            setQuestion({ id: ev.id, question: ev.question, options: ev.options || [] })
+            setQuestionFor(sessionId, { id: ev.id, question: ev.question, options: ev.options || [] })
             notifyAway({ sessionId, title: chatTitle, body: ev.question || 'Waiting for your answer.' })
+            if (vs) vs.commentary(`I have a question waiting in the app: ${ev.question || 'please answer it there.'}`, delegationId)
             break
           case 'plan_mode': setSession(s => (s && s.id === sessionId ? { ...s, planMode: ev.on } : s)); break
-          case 'stats': setStats(ev.stats); break
+          case 'stats': if (openSessionRef.current === sessionId) setStats(ev.stats); break
           case 'agent_turn': {
             // group chat: finalize the previous speaker's message, start the next
             endThinking()
@@ -556,7 +640,8 @@ function DesktopApp () {
             liveMsg.agentId = ev.agentId
             break
           }
-          case 'usage': setUsage(u => ({ input: ev.input ?? u?.input, output: ev.output ?? u?.output })); break
+          case 'usage': if (openSessionRef.current === sessionId) setUsage(u => ({ input: ev.input ?? u?.input, output: ev.output ?? u?.output, window: ev.window ?? u?.window, cacheRead: ev.cacheRead ?? u?.cacheRead })); break
+          case 'served_by': liveMsg.servedBy = ev.model; break
           case 'notice': liveMsg.parts.push({ type: 'notice', text: ev.text }); break
           // The turn ended before the work did. Not a notice — notices are
           // asides, and this is the headline.
@@ -568,7 +653,7 @@ function DesktopApp () {
             sawEnd = true
             liveMsg.parts.push({ type: 'notice', text: 'Stopped.' })
             break
-          case 'todos': setTodos(ev.todos || []); break
+          case 'todos': if (openSessionRef.current === sessionId) setTodos(ev.todos || []); break
           // Also the name a notification about this chat goes out under — the
           // first turn names the chat, and "New session" tells you nothing.
           case 'title': chatTitle = ev.title || chatTitle; setSession(s => (s && s.id === sessionId ? { ...s, title: ev.title } : s)); refreshSessions(); break
@@ -577,20 +662,31 @@ function DesktopApp () {
             api.getConfig().then(setConfig).catch(() => {})
             break
           case 'error':
-            setError(ev.message)
+            if (openSessionRef.current === sessionId) setError(ev.message)
             notifyAway({ sessionId, title: chatTitle, body: `That turn failed: ${ev.message}` })
+            if (vs) vs.commentary(`That did not work: ${String(ev.message).slice(0, 300)}`, delegationId)
             break
           default: break
         }
-        setLive({ ...liveMsg, parts: [...liveMsg.parts] })
-      }, skillIds)
+        setLiveFor(sessionId, { ...liveMsg, parts: [...liveMsg.parts] })
+      }, skillIds, messageId)
     } catch (e) {
-      setError(e.message)
+      // A duplicate is the server saying it already has this message; the
+      // check below brings its reply in instead of calling it a failure.
+      if (e.duplicate) wasDuplicate = true
+      else setError(e.message)
     }
 
-    if (streamingSessionRef.current === sessionId) {
-      streamingSessionRef.current = null
-      setApproval(null)
+    if (streamingRef.current.has(sessionId)) {
+      streamingRef.current.delete(sessionId)
+      setApprovalFor(sessionId, null)
+      // The spoken answer: the reply as prose, capped, handed to the voice to
+      // paraphrase. Sent whether the turn finished or dropped — silence is the
+      // one thing a person on a call cannot interpret.
+      if (vs) {
+        const said = spokenFrom(liveMsg.parts)
+        vs.commentary(said || (sawEnd ? 'Done — the result is in the chat.' : 'The connection to that turn dropped before it finished; what was done is saved in the chat.'), delegationId)
+      }
       // Only in the chat it happened in — an error banner about a turn you have
       // already navigated away from belongs to a conversation you are not reading.
       if (!sawEnd && openSessionRef.current === sessionId) setError(prev => prev || 'The connection to that turn dropped before it finished. Anything the agent had already done is saved; ask again to carry on.')
@@ -599,11 +695,35 @@ function DesktopApp () {
       // now that was silent either way. The tag is the session, so this replaces
       // any approval prompt still sitting in Notification Center for this chat.
       notifyAway({ sessionId, title: chatTitle, body: turnBody({ sawEnd, parts: liveMsg.parts }) })
-      setLive(null)
-      try {
-        const fresh = await api.getSession(sessionId)
-        setSession(prev => (prev && prev.id === sessionId ? fresh : prev))
-      } catch {}
+      if (openSessionRef.current !== sessionId) setFinishedAway(m => ({ ...m, [sessionId]: { title: chatTitle, at: Date.now() } }))
+      setLiveFor(sessionId, null)
+      // A turn that never started never wrote the user's message to disk, so
+      // refetching the saved session here is exactly what erased it. Keep the
+      // optimistic message on screen and tell them why it did not run; a real
+      // reload (switching chats) will reconcile. Only refetch once the turn
+      // actually began — then the server holds the message and the refetch is
+      // what brings back the saved reply.
+      if (started) {
+        try {
+          const fresh = await api.getSession(sessionId)
+          setSession(prev => (prev && prev.id === sessionId ? fresh : prev))
+        } catch {}
+      } else {
+        // ⚠️ "DID NOT SEND" MUST BE TRUE. A request whose answer was lost
+        // looks exactly like one that never arrived, and saying it did not send
+        // is how the same message gets typed and run twice. Ask the server.
+        let arrived = false
+        try {
+          const fresh = await api.getSession(sessionId)
+          arrived = fresh.messages.some(m => m.role === 'user' && m.id === messageId)
+          if (arrived) setSession(prev => (prev && prev.id === sessionId ? fresh : prev))
+        } catch {}
+        if (openSessionRef.current === sessionId) {
+          if (arrived && wasDuplicate) { /* the first copy is the one that runs; nothing to report */ }
+          else if (arrived) setError('Your message reached Radiant, but the connection dropped before the reply came back. What happened is saved in the chat — no need to send it again.')
+          else setError(prev => prev || 'That message did not send — a turn is already running in this chat. Stop it, or wait for it to finish, then try again.')
+        }
+      }
       refreshSessions()
       // ⚠️ AFTER THE TRANSCRIPT IS SAVED, NOT BEFORE. The server reads the last
       // assistant message to find the check's verdict, so advancing any earlier
@@ -613,20 +733,85 @@ function DesktopApp () {
     }
   }
 
+  // ---------- voice ----------
+  // A delegation that arrives mid-turn waits for the turn; GPT-Live keeps the
+  // conversation going meanwhile ("still working on the last one").
+  const sendRef = useRef(null)
+  useEffect(() => { sendRef.current = send })
+  const drainVoiceQueue = () => {
+    const next = voiceQueueRef.current.shift()
+    if (next && sendRef.current) sendRef.current({ text: next.text, voice: next.id })
+  }
+  useEffect(() => { if (!live?.streaming && voiceQueueRef.current.length) drainVoiceQueue() }, [live?.streaming])
+
+  const toggleVoice = () => {
+    if (voiceRef.current) { voiceRef.current.stop(); return }
+    if (!session) return
+    const sessionId = session.id
+    const Session = config?.settings?.voice?.provider === 'gemini' ? GeminiVoiceSession : VoiceSession
+    const v = new Session({
+      sessionId,
+      onState: (state, extra) => {
+        setVoice(prev => ({ ...prev, state, sessionId, seconds: extra?.seconds ?? prev.seconds }))
+        if (state === 'off') { voiceRef.current = null; voiceQueueRef.current = []; setVoice({ state: 'off', sessionId: null, rows: [], seconds: null }) }
+      },
+      onCaption: rows => setVoice(prev => ({ ...prev, rows })),
+      onEnd: async ({ rows, seconds }) => {
+        // Saved into the chat as a message of its own, so what was said is not
+        // lost when the strip goes away — and the next turn can read it.
+        try {
+          const fresh = await api.saveVoiceTranscript(sessionId, { rows, seconds })
+          setSession(prev => (prev && prev.id === sessionId ? fresh : prev))
+        } catch (e) { setError(`The voice transcript could not be saved: ${e.message}`) }
+      },
+      onDelegate: ({ id, text }) => {
+        if (!text) { v.commentary('I did not catch that — could you say it again?', id); return }
+        if (streamingRef.current.has(sessionId)) {
+          voiceQueueRef.current.push({ id, text })
+          v.thinking('The previous request is still running; this one is queued behind it.', id)
+          return
+        }
+        sendRef.current?.({ text, voice: id })
+      },
+      onError: msg => setError(msg)
+    })
+    voiceRef.current = v
+    v.start()
+  }
+  // Switching chats ends the call: the voice is tied to the chat it was started in.
+  useEffect(() => { if (voiceRef.current && session?.id !== voiceRef.current.sessionId) voiceRef.current.stop() }, [session?.id])
+
   // ⚠️ SAY SO IMMEDIATELY. Stopping is not instant — an in-flight tool has to be
   // killed and the stream has to close — and with no acknowledgement the button
   // read as broken. Tony: "the stop button does not seem to be doing anything."
   const stop = () => {
     if (!session) return
-    setLive(l => (l ? { ...l, stopping: true } : l))
+    setLiveFor(session.id, l => (l ? { ...l, stopping: true } : l))
     api.abort(session.id).catch(e => setError(e.message))
   }
+
+  // everything waiting on the user, across chats: approvals first, then
+  // questions, then turns that finished while another chat was open
+  const waiting = useMemo(() => {
+    const titleOf = id => sessions.find(s => s.id === id)?.title || (session?.id === id ? session.title : '')
+    const out = []
+    for (const [id, a] of Object.entries(approvalMap)) if (a) out.push({ sessionId: id, kind: 'approval', title: titleOf(id), text: a.args?.command || a.name })
+    for (const [id, q] of Object.entries(questionMap)) if (q) out.push({ sessionId: id, kind: 'question', title: titleOf(id), text: q.question })
+    for (const [id, f] of Object.entries(finishedAway)) out.push({ sessionId: id, kind: 'finished', title: f.title || titleOf(id), text: '' })
+    return out
+  }, [approvalMap, questionMap, finishedAway, sessions, session])
 
   // global keyboard shortcuts
   useEffect(() => {
     const onKey = e => {
       const meta = e.metaKey || e.ctrlKey
       if (meta && e.key.toLowerCase() === 'k') { e.preventDefault(); setPaletteOpen(o => !o) }
+      else if (meta && e.shiftKey && e.key.toLowerCase() === 'i') {
+        // ⇧⌘I: the next chat waiting on you — open it, and show the list
+        e.preventDefault()
+        setRightOpen(true); setRightTab('foryou')
+        if (waiting[0]) openSession(waiting[0].sessionId)
+      }
       else if (meta && e.key.toLowerCase() === 'n') { e.preventDefault(); newSession() }
       else if (meta && e.key === ',') { e.preventDefault(); openSettings() }
       else if (e.key === 'Escape' && live?.streaming) { stop() }
@@ -635,7 +820,9 @@ function DesktopApp () {
     return () => window.removeEventListener('keydown', onKey)
   })
   const answerApproval = async (id, approved) => {
-    setApproval(null)
+    // The prompt you answered is the one in the chat you are looking at — which
+    // is now the only chat that could have shown it to you.
+    if (session) setApprovalFor(session.id, null)
     await api.approve(id, approved)
   }
 
@@ -648,6 +835,11 @@ function DesktopApp () {
     <div className={'app' + (navOpen ? ' nav-open' : '')}>
       <MotionBackground kind={config.settings.motionBg} />
       {/* Unbidden, once, after an update — see components/WhatsNew.jsx */}
+      {/* ⚠️ NO BANNER FOR A SECOND MAC ANY MORE. It said "quit one of them"
+          across the bottom of every window, and Tony runs five Macs on one
+          folder. The server now reloads config.json when another Mac writes
+          it, so several copies are safe; the sentence that remains lives in
+          Settings → Devices, where the other Macs are already the subject. */}
       <WhatsNew />
       <div className='nav-backdrop' onClick={() => setNavOpen(false)} />
       <Sidebar
@@ -665,6 +857,9 @@ function DesktopApp () {
         onNewProject={newProject}
         onRenameProject={renameProject}
         onDeleteProject={deleteProject}
+        onSetProjectCwd={async (id, cwd) => {
+          try { await api.patchProject(id, { cwd }); refreshProjects() } catch (e) { setError(e.message) }
+        }}
         onMoveSession={moveSession}
         onNewGroup={() => { setGroupPickerOpen(true); setNavOpen(false) }}
         onCloseNav={() => setNavOpen(false)}
@@ -708,6 +903,18 @@ function DesktopApp () {
           onError={setError}
           onRefreshModels={refreshModels}
         />
+      ) : view === 'whiteboard' ? (
+        <Whiteboard
+          models={models}
+          sessions={sessions}
+          onError={setError}
+          onOpenChat={id => { setView('chat'); openSession(id) }}
+          onAskInChat={async (id, text) => {
+            setView('chat')
+            await openSession(id)
+            setComposeDraft({ sessionId: id, text, nonce: Date.now() })
+          }}
+        />
       ) : view === 'tasks' ? (
         <TaskBoard
           agents={config.agents || []}
@@ -738,6 +945,19 @@ function DesktopApp () {
         />
       ) : (
       <Chat
+        composeDraft={composeDraft}
+        tabsBar={<SessionTabs
+          tabs={tabs}
+          activeId={session?.id}
+          titleOf={id => (sessions.find(x => x.id === id)?.title || 'Chat')}
+          finished={finishedAway}
+          onPick={id => openSession(id)}
+          onClose={id => {
+            const rest = tabs.filter(x => x !== id)
+            setTabs(rest)
+            if (id === session?.id) { const at = tabs.indexOf(id); const next = rest[Math.min(at, rest.length - 1)]; if (next) openSession(next); else setSession(null) }
+          }}
+        />}
         serverHost={config.serverHost}
         platform={config.platform}
         skills={config.skills || []}
@@ -748,7 +968,13 @@ function DesktopApp () {
         onMenu={() => setNavOpen(true)}
         onNewGroup={newGroup}
         onTruncate={truncateSession}
+        onSessionReplaced={s => { if (s && session && s.id === session.id) setSession(s) }}
         onFork={forkSession}
+        onFollowUp={async on => {
+          if (!session) return
+          const fresh = await api.patchSession(session.id, { groupFollowUp: on })
+          setSession(prev => (prev && prev.id === fresh.id ? fresh : prev))
+        }}
         skillSuggestion={skillSuggestion}
         onReviewSkill={() => { setSkillSuggestion(null); setSettingsTab('skills'); setSettingsOpen(true) }}
         onOpenLibrary={() => { setAgentView('library'); setSettingsTab('agents'); setSettingsOpen(true) }}
@@ -771,10 +997,14 @@ function DesktopApp () {
         onToggleComputer={() => patchSession({ computerControl: !session.computerControl })}
         onTogglePlan={() => patchSession({ planMode: !session.planMode })}
         onSetEffort={v => patchSession({ effort: v })}
+        showThinking={config.settings.showThinking !== false}
+        onToggleThinking={() => saveSettings({ showThinking: config.settings.showThinking === false })}
+        voice={config.settings.voice?.enabled ? voice : null}
+        onToggleVoice={toggleVoice}
         approvalMode={config.settings.approvalMode || 'ask'}
         onCycleApproval={() => { const order = ['ask', 'auto', 'off']; const cur = config.settings.approvalMode || 'ask'; saveSettings({ approvalMode: order[(order.indexOf(cur) + 1) % 3] }) }}
         question={question}
-        onAnswer={answer => { if (question) { api.answerQuestion(question.id, answer).catch(() => {}); setQuestion(null) } }}
+        onAnswer={answer => { if (question) { api.answerQuestion(question.id, answer).catch(() => {}); setQuestionFor(session.id, null) } }}
         onSetCwd={cwd => patchSession({ cwd })}
         onNew={newSession}
         projects={projects}
@@ -782,6 +1012,9 @@ function DesktopApp () {
         onNewProject={newProject}
         onRenameProject={renameProject}
         onDeleteProject={deleteProject}
+        onSetProjectCwd={async (id, cwd) => {
+          try { await api.patchProject(id, { cwd }); refreshProjects() } catch (e) { setError(e.message) }
+        }}
         onMoveSession={moveSession}
         onRefreshModels={refreshModels}
       />
@@ -794,6 +1027,9 @@ function DesktopApp () {
           cwd={session?.cwd}
           mode={config.settings.mode}
           onClose={() => setRightOpen(false)}
+          session={session}
+          waiting={waiting}
+          onOpenSession={openSession}
         />
       )}
       {paletteOpen && (

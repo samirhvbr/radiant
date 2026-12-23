@@ -1,6 +1,10 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Markdown from './Markdown.jsx'
 import { Icon } from './Icons.jsx'
+import ComposerBar, { ThinkRail } from './ComposerBar.jsx'
+import { foldPlan } from '../turnfold.js'
+import { contextWindow } from '../../server/context-windows.js'
+import { SKILL_CATEGORIES } from '../../server/skill-categories.js'
 import { glyphColor } from '../theme.js'
 import { AgentGlyph } from './AgentIcons.jsx'
 import { api, getServer, apiUrl, authHeaders, deviceNoun } from '../api.js'
@@ -83,6 +87,106 @@ function TodoChecklist ({ todos }) {
 }
 
 // files this turn created or edited, as clickable chips
+// ⚠️ WHAT THE MODEL SAW, FROM THE TRANSCRIPT. Each round of a reply carries a
+// record of what was sent (server/providers.js, `assistant.sent`): model,
+// system size and a hash of it, tools attached, message count, tokens, cache
+// hits. Folded by default; opened, it answers the question that used to need
+// a benchmark. Two things it flags outright, because each is a bug we shipped:
+// the system text changing between rounds (kills the prompt cache), and the
+// message count not growing by exactly one round to round (same).
+function ModelSaw ({ sent }) {
+  const [open, setOpen] = React.useState(false)
+  if (!Array.isArray(sent) || !sent.length) return null
+  const k = n => n == null ? '—' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n)
+  const warnings = []
+  for (let i = 1; i < sent.length; i++) {
+    if (sent[i].systemSha !== sent[i - 1].systemSha) warnings.push(`round ${sent[i].round + 1}: the system text changed — the prompt cache cannot carry over`)
+    if (sent[i].items != null && sent[i - 1].items != null && sent[i].items <= sent[i - 1].items) warnings.push(`round ${sent[i].round + 1}: the conversation did not grow (${sent[i - 1].items} → ${sent[i].items} items) — it was rewritten, not appended`)
+  }
+  const last = sent[sent.length - 1]
+  const cached = sent.reduce((a, r) => a + (r.cacheRead || 0), 0)
+  const input = sent.reduce((a, r) => a + (r.input || 0), 0)
+  return (
+    <div className={'modelsaw' + (open ? ' is-open' : '')}>
+      <button className='modelsaw-toggle' onClick={() => setOpen(o => !o)} aria-expanded={open}>
+        What the model saw · {sent.length} round{sent.length === 1 ? '' : 's'} · {last.tools.length} tool{last.tools.length === 1 ? '' : 's'}{input ? ` · ${k(input)} in, ${input ? Math.round(100 * cached / input) : 0}% cached` : ''}{warnings.length ? ' · ⚠' : ''}
+      </button>
+      {open && (
+        <div className='modelsaw-body'>
+          {warnings.map((w, i) => <div key={i} className='modelsaw-warn'>{w}</div>)}
+          <table>
+            <thead><tr><th>Round</th><th>Model</th><th>System</th><th>Tools</th><th>Messages</th><th>Sent</th><th>Cached</th><th>Out</th></tr></thead>
+            <tbody>
+              {sent.map(r => (
+                <tr key={r.round}>
+                  <td>{r.round + 1}</td>
+                  <td title={`${r.provider} · ${r.api}`}>{r.model}</td>
+                  <td title={`sha ${r.systemSha} · ${r.volatileChars} chars change per turn`}>{k(r.systemChars)} chars</td>
+                  <td title={r.tools.join(', ')}>{r.tools.length}</td>
+                  <td title={`${r.items ?? '?'} items`}>{r.messages}{r.trimmed ? ' (trimmed)' : ''}</td>
+                  <td title='the provider’s count; ~ means Radiant’s estimate'>{r.input ? k(r.input) : '~' + k(r.estTokens)}</td>
+                  <td>{r.cacheRead ? k(r.cacheRead) : r.cacheWrite ? `+${k(r.cacheWrite)} written` : '—'}</td>
+                  <td>{k(r.output)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {sent[0].systemText && <details className='modelsaw-sys'><summary>System text ({k(sent[0].systemText.length)} chars)</summary><pre>{sent[0].systemText}</pre></details>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ⚠️ THE REPLY'S CHANGES, AND THE WAY BACK. Every turn in a project folder
+// is bracketed by two snapshots (server/checkpoints.js). This strip lists
+// the files between them, opens a diff per file, offers "Undo these
+// changes" (files only — the conversation stays, which is the point) and a
+// Comment button that drops "About <file>: " into the composer, so a note on
+// a diff becomes steering. Cline's checkpoints, per turn instead of per tool.
+function Checkpoint ({ ck, sessionId, onRestored, onComment }) {
+  const [open, setOpen] = useState(false)
+  const [diffOf, setDiffOf] = useState(null)
+  const [diff, setDiff] = useState('')
+  const [busy, setBusy] = useState(false)
+  if (!ck || !ck.after || ck.after === ck.before || !ck.files) return null
+  const show = async f => {
+    if (diffOf === f) { setDiffOf(null); return }
+    setDiffOf(f); setDiff('…')
+    try { const r = await api.checkpointDiff(sessionId, ck.before, ck.after, f); setDiff(r.diff || '(no text diff)') } catch (e) { setDiff('Could not read the diff: ' + e.message) }
+  }
+  const undo = async () => {
+    if (!window.confirm(`Put ${ck.files} file${ck.files === 1 ? '' : 's'} back the way they were before this reply? The conversation stays. This can itself be undone.`)) return
+    setBusy(true)
+    try { const r = await api.checkpointRestore(sessionId, ck.before); onRestored?.(r) } catch (e) { window.alert(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <div className={'ckpt' + (open ? ' is-open' : '')}>
+      <button className='ckpt-toggle' onClick={() => setOpen(o => !o)} aria-expanded={open}>
+        Changes · {ck.files} file{ck.files === 1 ? '' : 's'}
+      </button>
+      {open && (
+        <div className='ckpt-body'>
+          <div className='ckpt-files'>
+            {(ck.changes || []).map(c => (
+              <div key={c.file} className={'ckpt-file' + (diffOf === c.file ? ' is-open' : '')}>
+                <button className='ckpt-name' onClick={() => show(c.file)} title={c.file}>{c.file}</button>
+                <span className='ckpt-stat'>{c.added != null ? <><span className='add'>+{c.added}</span> <span className='del'>−{c.removed}</span></> : 'binary'}</span>
+                {onComment && <button className='ckpt-comment' onClick={() => onComment(c.file)} title='Say something about this file'>comment</button>}
+              </div>
+            ))}
+          </div>
+          {diffOf && <pre className='ckpt-diff'>{diff.split('\n').map((l, i) => <span key={i} className={l.startsWith('+') && !l.startsWith('+++') ? 'add' : l.startsWith('-') && !l.startsWith('---') ? 'del' : l.startsWith('@@') ? 'hunk' : ''}>{l + '\n'}</span>)}</pre>}
+          <div className='ckpt-row'>
+            <button className='small-btn' onClick={undo} disabled={busy}>{busy ? 'Restoring…' : 'Undo these changes'}</button>
+            <span className='ckpt-hint'>Files only — the conversation stays. Undo is itself undoable.</span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Deliverables ({ parts }) {
   const files = []
   const seen = new Set()
@@ -159,6 +263,27 @@ function ChoiceRelay ({ options, onPick }) {
   )
 }
 
+// an ask_user exchange that has already happened: the question, and what the
+// user chose, in the transcript where it belongs
+function AskedAndAnswered ({ part }) {
+  const question = part.args?.question || 'Which option?'
+  const m = /^The user answered: ([\s\S]*?)(?:\n\n\[reminder:[\s\S]*)?$/.exec(String(part.result || ''))
+  const answer = m ? m[1].trim() : null
+  // ⚠️ THE ANSWER IS THE USER'S VOICE — SHOW IT AS THEIRS. It used to sit inline
+  // in the agent's column tagged "You", which read as the agent talking to
+  // itself (Tony: "why are my responses inline like the agent's"). The question
+  // is the agent's, so it stays inline; the answer renders in the same
+  // right-aligned bubble as a typed message, so "you" always looks like you.
+  return (
+    <div className='asked'>
+      <div className='asked-q'><span className='asked-from'>Radiant asked</span>{question}</div>
+      {answer
+        ? <div className='msg msg-user asked-reply'><div className='bubble'>{answer}</div></div>
+        : <div className='asked-a asked-none'>{part.denied ? 'Not answered.' : String(part.result || 'Waiting for an answer…').slice(0, 200)}</div>}
+    </div>
+  )
+}
+
 // the agent paused to ask the user something (ask_user / plan approval)
 function QuestionCard ({ question, onAnswer }) {
   const [other, setOther] = useState('')
@@ -193,15 +318,20 @@ const TOOL_ICONS = {
   write_file: '✎',
   edit_file: '✎',
   list_dir: '▤',
-  job: '▤'
+  job: '▤',
+  research: '⌕',
+  recall: '↺'
 }
 
 function argSummary (name, args) {
   if (!args) return ''
   if (name === 'run_command') return args.command || ''
-  if (name === 'edit_file' || name === 'read_file' || name === 'write_file') return args.path || ''
+  if (name === 'edit_file' || name === 'write_file') return args.then ? `${args.path || ''}  →  ${args.then}` : (args.path || '')
+  if (name === 'read_file') return args.path || ''
+  if (name === 'recall') return [args.id, args.find ? `find "${args.find}"` : args.page ? `page ${args.page}` : ''].filter(Boolean).join(' · ')
   if (name === 'list_dir') return args.path || '.'
   if (name === 'job') return [args.action, args.id].filter(Boolean).join(' ')
+  if (name === 'research') { const qs = Array.isArray(args.questions) ? args.questions : []; return qs.length === 1 ? qs[0] : `${qs.length} questions in parallel` }
   return JSON.stringify(args)
 }
 
@@ -219,11 +349,34 @@ function ToolChip ({ part, compact = false }) {
       </button>
       {open && (
         <div className='tool-detail'>
+          {part.subagents && <ResearchRuns runs={part.subagents} />}
           {JSON.stringify(part.args, null, 2)}
           {part.result != null && '\n\n— result —\n' + part.result}
         </div>
       )}
     </>
+  )
+}
+
+// What each research subagent cost: one row per question, so a person can see
+// that "3 questions" was three small contexts on a cheap model and not the main
+// model reading everything.
+function ResearchRuns ({ runs }) {
+  const k = n => n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n || 0)
+  return (
+    <table className='research-runs'>
+      <thead><tr><th>Question</th><th>Model</th><th>Tokens in / out</th><th>Time</th></tr></thead>
+      <tbody>
+        {runs.map((r, i) => (
+          <tr key={i} className={r.error ? 'failed' : ''}>
+            <td>{r.question}</td>
+            <td>{r.model}</td>
+            <td>{r.error ? `failed: ${r.error}` : `${k(r.inTokens)} / ${k(r.outTokens)}${r.cachedIn ? ` · ${Math.round(r.cachedIn / Math.max(1, r.inTokens) * 100)}% cached` : ''}${r.tools ? ` · ${r.tools} tool${r.tools === 1 ? '' : 's'}` : ''}`}</td>
+            <td>{r.ms ? `${(r.ms / 1000).toFixed(1)}s` : ''}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   )
 }
 
@@ -401,7 +554,8 @@ function WorkingBadge ({ parts, thinkingActive, startedAt, lastEventAt }) {
   )
 }
 
-function AssistantMessage ({ parts, thinking, thinkingActive, thinkingSecs, streaming, model, agent, local, onChoose, onContinue, startedAt, lastEventAt }) {
+function AssistantMessage ({ parts, sent, routed, servedBy, lane, checkpoint, sessionId, onRestored, onComment, thinking, thinkingActive, thinkingSecs, streaming, model, agent, local, onChoose, onContinue, startedAt, lastEventAt, showThinking = true, workedMs = 0 }) {
+  const [foldOpen, setFoldOpen] = useState(false)
   const waiting = streaming && !parts.length && !thinking
   // A local model that isn't resident cold-loads its weights before the first token.
   // Reveal the note only after a beat, so a warm model (fast first token) never shows it.
@@ -417,11 +571,12 @@ function AssistantMessage ({ parts, thinking, thinkingActive, thinkingSecs, stre
         {agent
           ? <><span className='who-agent-emoji' style={isImported(agent) ? undefined : { '--ah': agent.hue ?? 'var(--accent-h)', color: glyphColor(agent.hue, 0.7, 0.16) }}><AgentGlyph agent={agent} size={14} /></span><span className='who-word'>{agent.name}</span></>
           : <><span className='logo-mark' aria-hidden /><span className='wordmark who-word'>Radiant</span></>}
-        {model && <span className='who-model'>{model}</span>}
+        {model && <span className='who-model' title={routed ? `Judged an easy message (${Math.round((routed.p || 0) * 100)}%${routed.judge === 'jev' ? ', by Jev' : ''}) and answered by ${model} instead of ${routed.from}. Settings → Models → Background work turns this off.` : undefined}>{lane ? 'instant' : model}{servedBy ? <span className='who-routed' title='Jev Router picked this model for this message'> → {servedBy}</span> : null}{routed ? <span className='who-routed'> · routed</span> : null}</span>}
         {streaming && <WorkingBadge parts={parts} thinkingActive={thinkingActive} startedAt={startedAt} lastEventAt={lastEventAt} />}
       </div>
-      {thinking ? <ThinkingTrace thinking={thinking} active={Boolean(thinkingActive)} seconds={thinkingSecs} /> : null}
+      {thinking && showThinking ? <ThinkingTrace thinking={thinking} active={Boolean(thinkingActive)} seconds={thinkingSecs} /> : null}
       {(() => {
+        const renderParts = list => {
         // Walk the parts, gathering consecutive tool chips so a run of them can
         // be shown as one line. Anything that is not a chip — a sentence, a
         // widget, a notice — ends the run, because that is where the agent
@@ -435,13 +590,20 @@ function AssistantMessage ({ parts, thinking, thinkingActive, thinkingSecs, stre
             : <ToolRun key={'run' + out.length} parts={run} />)
           run = []
         }
-        parts.forEach((p, i) => {
-          if (p.type === 'tool' && !p.widget && p.name !== 'show_widget' && p.name !== 'todo_write' && !p.hidden) {
+        list.forEach((p, i) => {
+          if (p.type === 'tool' && !p.widget && p.name !== 'show_widget' && p.name !== 'todo_write' && p.name !== 'ask_user' && !p.hidden) {
             run.push(p)
             return
           }
           flush()
           if (p.type === 'text') out.push(<Markdown key={i} text={p.text} />)
+          // ⚠️ THE USER'S ANSWER IS PART OF THE CONVERSATION. An ask_user
+          // exchange was stored as a tool call — question in the arguments,
+          // "The user answered: …" in the result — and rendered as one more
+          // chip inside a folded "4 tool calls" row. Tony answered a question
+          // and his answer was nowhere on screen while the agent carried on as
+          // if it had been. Show the question, and the answer as his.
+          else if (p.type === 'tool' && p.name === 'ask_user') out.push(<AskedAndAnswered key={p.id || i} part={p} />)
           else if (p.type === 'tool' && (p.widget || p.name === 'show_widget')) out.push(<AgentWidget key={p.id || i} spec={p.widget || p.args} onChoose={onChoose} />)
           else if (p.type === 'notice') out.push(<div key={i} className='notice'>{p.text}</div>)
           // ⚠️ THE ONE THING IN A TRANSCRIPT THAT MUST NOT BE QUIET. This was a
@@ -461,8 +623,29 @@ function AssistantMessage ({ parts, thinking, thinkingActive, thinkingSecs, stre
         })
         flush()
         return out
+        }
+        // A finished turn folds to one line and the answer stays — the rule lives in turnfold.js.
+        const plan = foldPlan(parts, { streaming })
+        if (!plan.fold) return renderParts(parts)
+        const { worked, answer, nTools, failed } = plan
+        const secs = Math.round((workedMs || 0) / 1000)
+        return (
+          <>
+            <div className={'worked-fold' + (foldOpen ? ' is-open' : '') + (failed ? ' has-fail' : '')}>
+              <button className='worked-fold-head' aria-expanded={foldOpen} onClick={() => setFoldOpen(o => !o)}>
+                <span className='worked-fold-caret' aria-hidden>{foldOpen ? '▾' : '▸'}</span>
+                <span className='worked-fold-label'>{secs >= 1 ? `Worked for ${clock(secs)}` : 'Worked'} · {nTools} tool calls</span>
+                {failed > 0 && <span className='worked-fold-fail'>✕ {failed} failed</span>}
+              </button>
+              {foldOpen && <div className='worked-fold-body'>{renderParts(worked)}</div>}
+            </div>
+            {renderParts(answer)}
+          </>
+        )
       })()}
       {!streaming && <Deliverables parts={parts} />}
+      {!streaming && <Checkpoint ck={checkpoint} sessionId={sessionId} onRestored={onRestored} onComment={onComment} />}
+      {!streaming && <ModelSaw sent={sent} />}
       {waiting && (slowWait
         ? <div className='notice loading-note'>
             <span className='shimmer'>Loading the model into memory…</span>
@@ -513,56 +696,12 @@ const readPins = () => {
 // not reason, or a provider that rejects the parameter, is untouched until you
 // deliberately ask for a level. The three APIs each spell it differently; the
 // server maps this one word onto whichever shape the provider wants.
-const EFFORT_STOPS = [
-  ['auto', 'Auto', "The provider's own default"],
-  ['low', 'Low', 'Answer quickly, think briefly'],
-  ['medium', 'Medium', 'A balance of speed and care'],
-  ['high', 'High', 'Think hard before answering']
-]
-
-function ThinkRail ({ value, onPick }) {
-  const at = Math.max(0, EFFORT_STOPS.findIndex(([id]) => id === (value || 'auto')))
-  const rail = useRef(null)
-  const [box, setBox] = useState(null)
-
-  // ⚠️ THE PILL HAS TO MEASURE THE STOP, NOT ASSUME A QUARTER OF THE RAIL. The
-  // labels are different lengths — "Auto" against "Medium" — so four equal
-  // quarters never line up with them: the pill sat off-centre on Low and clipped
-  // Medium. Tony: "you didnt fix the spacing of low medium and high text in the
-  // thinking window." Measured, it fits whatever the words happen to be, in any
-  // language.
-  useLayoutEffect(() => {
-    const el = rail.current?.children?.[at + 1]   // +1: the pill itself is first
-    if (el) setBox({ left: el.offsetLeft, width: el.offsetWidth })
-  }, [at, value])
-
-  return (
-    <div className='think-rail' ref={rail} role='group' aria-label='Thinking level'>
-      <span
-        className='think-pill'
-        aria-hidden
-        style={box ? { transform: `translateX(${box.left}px)`, width: box.width } : { opacity: 0 }}
-      />
-      {EFFORT_STOPS.map(([id, label, hint], n) => (
-        <button
-          key={id}
-          className={'think-stop' + (n === at ? ' is-on' : '')}
-          aria-pressed={n === at}
-          data-tip={hint}
-          data-tip-below
-          title={hint}
-          onClick={() => onPick(id)}
-        >{label}</button>
-      ))}
-    </div>
-  )
-}
-
 export function ModelPicker ({ session, models, onPick, onRefresh, placeholder, clearLabel, effort, onSetEffort }) {
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const [collapsed, setCollapsed] = useState({}) // providerName -> explicit collapse override
   const [pins, setPins] = useState(readPins)
+  const [signInProblems, setSignInProblems] = useState([])
   const ref = useRef(null)
 
   const togglePin = (m, e) => {
@@ -607,15 +746,15 @@ export function ModelPicker ({ session, models, onPick, onRefresh, placeholder, 
         aria-expanded={open}
         aria-haspopup='listbox'
         aria-controls='model-bloom'
-        onClick={() => { setOpen(o => !o); onRefresh() }}
+        onClick={() => { setOpen(o => !o); onRefresh(); api.oauthProblems().then(setSignInProblems).catch(() => {}) }}
       >
         {session?.model
           ? <>
               <span className='provider-tag'>{current?.providerName || session.provider}</span>
               <span className='model-name'>{session.model}</span>
             </>
-          : (placeholder || 'Pick a model')}
-        <span aria-hidden style={{ fontSize: 9 }}>▲</span>
+          : <span className='model-ph'>{placeholder || 'Pick a model'}</span>}
+        <span className='model-caret' aria-hidden>▲</span>
       </button>
       {open && (
         <div className='model-menu' id='model-bloom' role='listbox'>
@@ -667,6 +806,7 @@ export function ModelPicker ({ session, models, onPick, onRefresh, placeholder, 
                       onClick={() => { onPick(m); setOpen(false) }}
                     >
                       <span className='mo-name'>{m.id}</span>
+                      {m.id === 'typesafe/jev-router' && <span className='mo-provider'>picks the best model for each message</span>}
                       <span
                         className={'mo-pin' + (pins.includes(pinId(m)) ? ' is-on' : '')}
                         role='button'
@@ -678,6 +818,14 @@ export function ModelPicker ({ session, models, onPick, onRefresh, placeholder, 
                 </div>
               )
             })}
+            {/* a subscription whose sign-in died lists no models — say so, or the group
+                just vanishes ("why did anthropic subscription disappear?") */}
+            {!searching && signInProblems.map(p => (
+              <div key={p.provider} className='model-signin-problem' role='note'>
+                <span className='mg-name'>{p.providerName}</span>
+                <span>Sign-in expired. Sign in again in Settings → Providers to see its models.</span>
+              </div>
+            ))}
             {!filtered.length && (
               <div className='empty'>
                 No models. Add an API key in Settings, or start Ollama / LM Studio for local models.
@@ -764,21 +912,7 @@ const fmtTok = n => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : S
 // than a percentage of a guess. A long chat degrading quietly as it overflows
 // is the failure this exists to prevent; a confidently wrong gauge would be
 // worse than none.
-const CONTEXT_WINDOWS = [
-  [/claude.*(opus|sonnet|haiku)/i, 200_000],
-  [/gpt-5|gpt-4\.1|o[34]/i, 400_000],
-  [/gpt-4o|gpt-4-turbo/i, 128_000],
-  [/gemini.*(pro|flash)/i, 1_000_000],
-  [/grok/i, 131_072],
-  [/deepseek/i, 65_536],
-  [/qwen.*(2\.5|3)/i, 32_768],
-  [/llama.*3\.[123]/i, 128_000],
-  [/mistral|mixtral/i, 32_768]
-]
-function contextWindow (model) {
-  for (const [re, n] of CONTEXT_WINDOWS) if (re.test(model || '')) return n
-  return null
-}
+// One table with the server — see server/context-windows.js for why.
 const kfmt = n => n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n)
 
 function ContextGauge ({ usage, model }) {
@@ -801,7 +935,8 @@ function ContextGauge ({ usage, model }) {
   const bumped = bump ? ' is-bumped' : ''
   const used = usage?.input
   if (!used) return <span className={'usage-note' + bumped}>{usage?.output ?? '–'} out</span>
-  const win = contextWindow(model)
+  // a local model's window comes from the server (Ollama reports what it loaded)
+  const win = contextWindow(model) || usage?.window
   if (!win) return <span className={'usage-note' + bumped}>{kfmt(used)} in · {usage.output ?? '–'} out</span>
   const pct = Math.min(100, Math.round((used / win) * 100))
   const level = pct >= 90 ? ' is-full' : pct >= 70 ? ' is-high' : ''
@@ -817,54 +952,88 @@ function StatsChip ({ stats }) {
   if (!stats || !stats.turns) return null
   const secs = Math.round((stats.llmMs + stats.toolMs) / 1000)
   return (
-    <span className='stats-chip' title={`This session\n${stats.turns} turn(s)\n${stats.inTokens} in / ${stats.outTokens} out tokens\nLLM: ${(stats.llmMs / 1000).toFixed(1)}s · tools: ${(stats.toolMs / 1000).toFixed(1)}s`}>
-      {stats.turns}⟳ · {fmtTok(stats.inTokens + stats.outTokens)} tok · {secs}s
+    /* ⚠️ SAY HOW MUCH WAS CACHED, or the total is unreadable. An agentic turn
+       re-sends the conversation every round, so the input count climbs into the
+       millions on a chat of a few hundred thousand tokens — that is the loop
+       working, and the only thing that says whether it is expensive is the share
+       the provider served from its prompt cache at a fraction of the price.
+       Without it the chip is just a frightening number. */
+    <span className='stats-chip' title={`This session\n${stats.turns} turn(s)\n${stats.inTokens.toLocaleString()} in${stats.cachedIn ? ` (${Math.round(stats.cachedIn / stats.inTokens * 100)}% served from the provider's cache)` : ''} / ${stats.outTokens.toLocaleString()} out tokens\nAn agentic turn re-sends the conversation each round, so "in" counts every round.\nLLM: ${(stats.llmMs / 1000).toFixed(1)}s · tools: ${(stats.toolMs / 1000).toFixed(1)}s${stats.bgIn ? `\nBackground housekeeping (titles, memory, skill ideas): ${stats.bgCalls || 0} call(s), ${(stats.bgIn + (stats.bgOut || 0)).toLocaleString()} tokens on a cheap model` : ''}${stats.researchIn ? `\nResearch subagents: ${stats.researchCalls || 0} question(s), ${(stats.researchIn + (stats.researchOut || 0)).toLocaleString()} tokens on a fast model, kept out of this chat's context` : ''}`}>
+      {stats.turns}⟳ · {fmtTok(stats.inTokens + stats.outTokens)} tok{stats.cachedIn ? ` · ${Math.round(stats.cachedIn / stats.inTokens * 100)}% cached` : ''} · {secs}s
     </span>
   )
 }
 
 // reusable parameterized task templates, from the composer
-function RecipeMenu ({ recipes, onUse }) {
+/**
+ * The skills, from a button.
+ *
+ * ⚠️ THIS WAS "RECIPES" — a menu of task templates nobody used. Tony: "that
+ * recipies button is useless. if anything, I would replace it with skills.
+ * popup the skills list with that button and insert on click." Same slot,
+ * same behaviour as picking a skill from the slash palette: the command goes
+ * into the box as /name, visible and editable, and sending is what invokes it.
+ * Skills already pinned to this chat are left out — they are on every turn.
+ */
+const SKILL_MENU_COLLAPSED = 'radiant.skillMenu.collapsed'
+function SkillMenu ({ skills, activeIds = [], onPick }) {
   const [open, setOpen] = useState(false)
-  const [active, setActive] = useState(null)
-  const [vals, setVals] = useState({})
+  const [q, setQ] = useState('')
+  // ⚠️ GROUPED LIKE THE MODEL PICKER. Tony: "in the chat skills selector a
+  // toggle like in the model selector." Each category is a header with a caret
+  // and a count; a click folds it; the fold is remembered. A filter opens
+  // everything, because you are looking for one thing by name.
+  const [collapsed, setCollapsed] = useState(() => { try { return JSON.parse(localStorage.getItem(SKILL_MENU_COLLAPSED) || '{}') } catch { return {} } })
+  const toggleGroup = c => setCollapsed(prev => { const next = { ...prev, [c]: !prev[c] }; try { localStorage.setItem(SKILL_MENU_COLLAPSED, JSON.stringify(next)) } catch {}; return next })
   const ref = useRef(null)
   useEffect(() => {
-    const close = e => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setActive(null) } }
+    const close = e => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setQ('') } }
     document.addEventListener('mousedown', close)
     return () => document.removeEventListener('mousedown', close)
   }, [])
-  if (!recipes?.length) return null
-  const render = r => r.template.replace(/\{(\w+)\}/g, (_, k) => vals[k] || `{${k}}`)
-  const use = r => {
-    if (r.params?.length && r.params.some(p => !(vals[p.name] || '').trim())) return
-    onUse(r.params?.length ? render(r) : r.template); setOpen(false); setActive(null); setVals({})
-  }
+  const slug = name => String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const list = (skills || [])
+    .filter(sk => !activeIds.includes(sk.id))
+    .map(sk => ({ id: sk.id, cmd: '/' + slug(sk.name), name: sk.name, desc: sk.description || '', enabled: sk.enabled, category: sk.category || 'Other' }))
+    .filter(c => !q || c.cmd.includes(q.toLowerCase()) || c.name.toLowerCase().includes(q.toLowerCase()))
+    .sort((a, b) => a.cmd.localeCompare(b.cmd))
+  // ⚠️ THE HEADERS ARE ALPHABETICAL TOO, not SKILL_CATEGORIES order. The skills
+  // inside each group were already sorted, but the groups came out in the
+  // curated order the categories are declared in (Coding, Apple, Design,
+  // Writing…), which reads as no order at all when you are hunting for one by
+  // name. Tony: "the skils list in the chat box should be alphabetical."
+  // "Other" is a catch-all, not a peer category, so it stays at the bottom.
+  const groups = [...SKILL_CATEGORIES]
+    .sort((a, b) => (a === 'Other') - (b === 'Other') || a.localeCompare(b))
+    .map(c => [c, list.filter(x => x.category === c)])
+    .filter(([, xs]) => xs.length)
   return (
     <div ref={ref} style={{ position: 'relative', display: 'flex' }}>
-      
-              <button className='attach-btn' title='Recipes' data-tip={'Recipes — insert a reusable\ntask template into the message'} onClick={() => { setOpen(o => !o); setActive(null) }}><Icon.sparkle size={16} /></button>
+      <button className={'attach-btn' + (open ? ' is-on' : '')} title='Skills' aria-expanded={open} data-tip={'Skills — pick one and it goes into\nthe message as /name; send to use it'} onClick={() => { setOpen(o => !o); setQ('') }}><Icon.sparkle size={15} /><span className='pill-label'>Skills</span></button>
       {open && (
-        <div className='recipe-menu'>
-          {!active ? recipes.map(r => (
-            <button key={r.id} className='recipe-item' onClick={() => { if (r.params?.length) { setActive(r); setVals({}) } else { onUse(r.template); setOpen(false) } }}>
-              <span className='recipe-name'>{r.name}</span>
-              <span className='recipe-desc'>{r.desc}</span>
-            </button>
-          )) : (
-            <div className='recipe-form'>
-              <div className='recipe-form-title'>{active.name}</div>
-              {active.params.map((p, i) => (
-                <label key={p.name} className='recipe-field'>{p.label}
-                  <input autoFocus={i === 0} placeholder={p.placeholder} value={vals[p.name] || ''} onChange={e => setVals(v => ({ ...v, [p.name]: e.target.value }))} onKeyDown={e => e.key === 'Enter' && use(active)} />
-                </label>
-              ))}
-              <div className='row' style={{ marginTop: 8 }}>
-                <button className='small-btn primary' onClick={() => use(active)}>Use</button>
-                <button className='small-btn' onClick={() => setActive(null)}>Back</button>
-              </div>
-            </div>
+        <div className='recipe-menu skill-menu'>
+          {skills.length > 6 && (
+            <input className='skill-menu-filter' autoFocus placeholder='Filter skills…' value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { setOpen(false); setQ('') } if (e.key === 'Enter' && list[0]) { onPick(list[0]); setOpen(false); setQ('') } }} />
           )}
+          {groups.map(([cat, xs]) => {
+            const col = !q && collapsed[cat]
+            return (
+              <React.Fragment key={cat}>
+                <button type='button' className='model-group-label' onClick={() => toggleGroup(cat)} aria-expanded={!col}>
+                  <span className='mg-caret'>{col ? '▸' : '▾'}</span>
+                  <span className='mg-name'>{cat}</span>
+                  <span className='mg-count'>{xs.length}</span>
+                </button>
+                {!col && xs.map(c => (
+                  <button key={c.id} className='recipe-item' onMouseDown={e => { e.preventDefault(); onPick(c); setOpen(false); setQ('') }}>
+                    <span className='recipe-name'>{c.cmd}{!c.enabled && <span className='slash-kind'> · off elsewhere</span>}</span>
+                    {c.desc && <span className='recipe-desc'>{c.desc}</span>}
+                  </button>
+                ))}
+              </React.Fragment>
+            )
+          })}
+          {!list.length && <div className='recipe-desc' style={{ padding: '8px 10px' }}>{skills.length ? 'No skill matches.' : 'No skills yet — add some in Settings → Skills.'}</div>}
         </div>
       )}
     </div>
@@ -894,7 +1063,97 @@ export function GroupPicker ({ agents, onStart, onCancel }) {
   )
 }
 
-export default function Chat ({ session, live, todos = [], stats, approval, question, onAnswer, usage, error, models, agents = [], recipes = [], onSend, onStop, onApproval, onPickModel, onToggleTools, onToggleComputer, onTogglePlan, onSetCwd, onNew, onNewGroup, onTruncate, onRefreshModels, skillSuggestion, onReviewSkill, onDismissSuggestion, onOpenLibrary, rightOpen, onToggleRight, onMenu, approvalMode = 'ask', onCycleApproval, onFork, skills = [], onAddSkill, onRemoveSkill, serverHost, platform, onSetEffort }) {
+/**
+ * Live captions for a call: one row per stretch of one speaker, both speakers
+ * allowed to grow at once, following the newest text unless the reader has
+ * scrolled up to read something earlier.
+ */
+function VoiceCaptions ({ rows = [] }) {
+  const ref = useRef(null)
+  const stick = useRef(true)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    if (stick.current) el.scrollTop = el.scrollHeight
+  }, [rows])
+  const onScroll = () => {
+    const el = ref.current
+    if (!el) return
+    stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+  }
+  if (!rows.length) return <div className='voice-captions is-empty'>Say what you need. Anything real goes to the agent in this chat; approvals stay here.</div>
+  return (
+    <div className='voice-captions' ref={ref} onScroll={onScroll}>
+      {rows.map(r => (
+        <div key={r.id} className={'voice-row is-' + r.who}><b>{r.who === 'you' ? 'You' : 'Radiant'}</b><span>{r.text}</span></div>
+      ))}
+    </div>
+  )
+}
+
+// The current branch's GitHub PR, above the composer — Cline's desktop idea.
+// Read-only: it shows the PR, its merge state, its size and CI, opens links in
+// the browser, and offers Create PR (which opens GitHub's compare page). It
+// polls every 30s and on window focus, and renders nothing when there is
+// nothing to show (no PR, default branch, no gh, not a GitHub repo).
+function PrRow ({ cwd, sessionId }) {
+  const [pr, setPr] = useState(null)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    setPr(null); setOpen(false)
+    if (!cwd) return
+    let alive = true
+    const load = () => api.getPr(cwd).then(r => { if (alive) setPr(r) }).catch(() => { if (alive) setPr(null) })
+    load()
+    const t = setInterval(load, 30000)
+    const onFocus = () => load()
+    window.addEventListener('focus', onFocus)
+    return () => { alive = false; clearInterval(t); window.removeEventListener('focus', onFocus) }
+  }, [cwd, sessionId])
+  if (!pr || !pr.show) return null
+  const openUrl = u => u && window.open(u, '_blank', 'noopener')
+  if (!pr.hasPr) {
+    return (
+      <div className='pr-row'>
+        <span className='pr-branch'><Icon.branch size={12} /> {pr.branch}</span>
+        <span className='pr-none'>no pull request</span>
+        {pr.compareUrl && <button className='pr-create' onClick={() => openUrl(pr.compareUrl)}>Create PR</button>}
+      </div>
+    )
+  }
+  const p = pr.pr
+  const mergeWord = { ready: 'mergeable', blocked: 'blocked', behind: 'behind', unknown: '' }[p.mergeTone] || ''
+  const fails = pr.checks.filter(c => c.state === 'fail').length
+  const pend = pr.checks.filter(c => c.state === 'pending').length
+  const ciWord = pr.ciState === 'pass' ? 'checks passed'
+    : pr.ciState === 'fail' ? `${fails} check${fails === 1 ? '' : 's'} failed`
+      : pr.ciState === 'pending' ? `${pend} running` : ''
+  return (
+    <div className='pr-row'>
+      <button className='pr-num' onClick={() => openUrl(p.url)} title={p.title}>
+        <Icon.branch size={12} /> PR #{p.number}{p.isDraft ? ' · draft' : ''}
+      </button>
+      {mergeWord && <span className={'pr-merge is-' + p.mergeTone}>{mergeWord}</span>}
+      <span className='pr-diff'><span className='pr-add'>+{p.additions}</span> <span className='pr-del'>{'−'}{p.deletions}</span></span>
+      {pr.ciState !== 'none' && (
+        <button className={'pr-ci is-' + pr.ciState} onClick={() => setOpen(o => !o)} aria-expanded={open}>
+          <span className='pr-ci-dot' aria-hidden />{ciWord}{pr.checks.length ? ` ${open ? '\u25be' : '\u25b8'}` : ''}
+        </button>
+      )}
+      {open && pr.checks.length > 0 && (
+        <div className='pr-checks'>
+          {pr.checks.map((c, i) => (
+            <button key={i} className={'pr-check is-' + c.state} onClick={() => openUrl(c.url)} disabled={!c.url} title={c.url || ''}>
+              <span className='pr-ci-dot' aria-hidden />{c.name}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export default function Chat ({ session, live, todos = [], stats, approval, question, onAnswer, usage, error, models, agents = [], recipes = [], onSend, onStop, onApproval, onPickModel, onToggleTools, onToggleComputer, onTogglePlan, onSetCwd, onNew, onNewGroup, onTruncate, onRefreshModels, skillSuggestion, onReviewSkill, onDismissSuggestion, onOpenLibrary, rightOpen, onToggleRight, onMenu, approvalMode = 'ask', onCycleApproval, onFork, onFollowUp, onSessionReplaced, skills = [], onAddSkill, onRemoveSkill, serverHost, platform, onSetEffort, showThinking = true, onToggleThinking, voice = null, onToggleVoice, tabsBar = null, composeDraft = null }) {
   // ⚠️ TOOLS RUN ON THE SERVER'S MAC. Computer control is the one where that is
   // dangerous rather than merely surprising: the mouse that moves, the keys that
   // get typed and the screen that is captured all belong to the machine running
@@ -905,6 +1164,13 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
   const [groupPicker, setGroupPicker] = useState(false)
   const [pickAgent, setPickAgent] = useState(false) // splash: reveal the agent picker
   const [draft, setDraft] = useState('')
+  // a request written by another screen (the whiteboard's "Ask in the linked chat"):
+  // it goes in the box for the person to read and send, never sent for them
+  useEffect(() => {
+    if (!composeDraft || composeDraft.sessionId !== session?.id) return
+    setDraft(composeDraft.text)
+    setTimeout(() => textareaRef.current?.focus(), 0)
+  }, [composeDraft?.nonce, session?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ⚠️ DICTATION IS ON-DEVICE. The helper refuses any locale without an offline
   // model rather than sending your microphone to Apple; see native/RadiantControl
@@ -1058,6 +1324,20 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
   }, [draft, session?.cwd])
   const applyFile = path => {
     setDraft(d => d.replace(/@[\w./-]*$/, '@' + path + ' '))
+    setFileMatches([])
+    setTimeout(() => textareaRef.current?.focus(), 0)
+  }
+  // ⚠️ IN A GROUP CHAT, @ IS ALSO HOW YOU PICK WHO ACTS. "@Coder, plan the
+  // stack" makes Coder the only one to answer, with tools; the others read it
+  // and stay quiet. The menu offers the room first, files after. See group.js.
+  const slugName = n => String(n || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const agentMatches = atMatch && session?.group
+    ? (session.participants || []).map(id => agents.find(a => a.id === id)).filter(Boolean)
+        .map(a => ({ id: a.id, name: a.name, slug: slugName(a.name), emoji: a.emoji }))
+        .filter(a => a.slug.startsWith(atMatch[1].toLowerCase()) || a.slug.replace(/-/g, '').startsWith(atMatch[1].toLowerCase()))
+    : []
+  const applyAgent = a => {
+    setDraft(d => d.replace(/@[\w./-]*$/, '@' + a.slug + ' '))
     setFileMatches([])
     setTimeout(() => textareaRef.current?.focus(), 0)
   }
@@ -1220,6 +1500,7 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
 
   return (
     <main className='main'>
+      {tabsBar}
       <div className='topbar'>
         <button className='menu-btn' onClick={onMenu} title='Menu' aria-label='Open menu'><MenuIcon /></button>
         <div className='title'>{session.title}</div>
@@ -1228,7 +1509,7 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
         <button
           className='cwd-chip'
           title={session.cwd}
-          data-tip={'Workspace folder — the agent reads &\nwrites here. Click to change.'} data-tip-below data-tip-end
+          data-tip={'Workspace folder — the agent reads and writes here. Click to change.'} data-tip-below data-tip-end
           onClick={async () => {
             const next = window.radiantNative?.pickFolder
               ? await window.radiantNative.pickFolder(session.cwd)
@@ -1256,6 +1537,22 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
               </span>
             )
           })}
+          {/* ⚠️ THE ROOM OPTION, issue #18. iandouglas asked for exactly this:
+              "when sending output from one agent to another, ask that second
+              agent to evaluate if its previous work/planning needs to change."
+              On, naming one agent sweeps the rest in to re-plan — the same
+              thing typing @others does by hand, so there is one behaviour to
+              learn rather than two. Off by default: it is a turn per agent. */}
+          <button
+            type='button'
+            className={'group-roster-opt' + (session.groupFollowUp ? ' on' : '')}
+            onClick={() => onFollowUp?.(!session.groupFollowUp)}
+            aria-pressed={Boolean(session.groupFollowUp)}
+            data-tip={'When you address one agent by name, the others update\ntheir own plans in light of it instead of staying silent.\nSame as typing @others yourself.'}
+            data-tip-below
+          >
+            {session.groupFollowUp ? '✓ ' : ''}others re-plan
+          </button>
         </div>
       )}
 
@@ -1264,6 +1561,18 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
           {session.messages.map((m, i) =>
             m.compacted
               ? <CompactedMarker key={i} text={m.text} />
+              : m.role === 'voice'
+              ? <div key={i} className='msg msg-voice'>
+                  <div className='voice-card'>
+                    <div className='voice-card-head'>
+                      <Icon.waves size={13} />
+                      <span>Voice conversation{m.seconds ? ` · ${Math.max(1, Math.round(m.seconds / 60))} min` : ''}</span>
+                    </div>
+                    {(m.rows || []).map((r, j) => (
+                      <div key={j} className={'voice-row is-' + r.who}><b>{r.who === 'you' ? 'You' : 'Radiant'}</b><span>{r.text}</span></div>
+                    ))}
+                  </div>
+                </div>
               : m.role === 'user'
               ? <div key={i} className='msg msg-user'>
                   <div className='bubble'>
@@ -1274,6 +1583,7 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
                           : <span key={j} className='msg-attach-file'><Icon.file size={13} /> {a.name}</span>)}
                       </div>
                     )}
+                    {m.voice && <span className='msg-spoken' title='Said aloud in a voice conversation'><Icon.waves size={12} /></span>}
                     {m.text}
                   </div>
                   {(onFork || onTruncate) && !live && (
@@ -1305,16 +1615,18 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
                     This turn ended without a reply. The model returned nothing — ask again, or try another model.
                   </div>
                 )
-                : <AssistantMessage key={i} parts={m.parts || []} model={m.model} agent={m.agentId ? agents.find(a => a.id === m.agentId) || sessionAgent : sessionAgent} onChoose={onWidgetChoice} onContinue={continueTurn} />
+                : <AssistantMessage key={i} parts={m.parts || []} sent={m.sent} routed={m.routed} servedBy={m.servedBy} lane={m.lane} checkpoint={m.checkpoint} sessionId={session.id} onRestored={r => onSessionReplaced?.(r.session)} onComment={f => { setDraft(d => (d ? d + '\n' : '') + `About ${f.split('/').pop()}: `); setTimeout(() => textareaRef.current?.focus(), 0) }} model={m.model} agent={m.agentId ? agents.find(a => a.id === m.agentId) || sessionAgent : sessionAgent} onChoose={onWidgetChoice} onContinue={continueTurn} showThinking={showThinking} workedMs={m.workedMs} />
           )}
           {live && (
             <AssistantMessage
               onContinue={continueTurn}
               agent={live.agentId ? agents.find(a => a.id === live.agentId) || sessionAgent : sessionAgent}
               model={session.model}
+              servedBy={live.servedBy}
               local={['ollama', 'lmstudio'].includes(session.provider)}
               parts={live.parts}
               thinking={live.thinking}
+              showThinking={showThinking}
               thinkingActive={live.thinkingActive}
               thinkingSecs={live.thinkingSecs}
               streaming={live.streaming}
@@ -1325,10 +1637,29 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
           )}
           {approval && (
             <div className='approval-card'>
-              <div className='q'>Run this command in <span className='mono'>{session.cwd?.replace(/^\/Users\/[^/]+/, '~')}</span>?</div>
-              <code>{approval.args?.command}</code>
+              {/* ⚠️ SAY WHAT IS BEING APPROVED. The card used to say "Run this
+                  command" for every call, including a file write — where the
+                  command box came up empty — and a write can now carry a fused
+                  `then` command, which must be on screen before anyone says yes. */}
+              {(approval.name === 'write_file' || approval.name === 'edit_file') ? (
+                <>
+                  <div className='q'>{approval.name === 'write_file' ? 'Write' : 'Edit'} <span className='mono'>{approval.args?.path}</span>{approval.args?.then ? ', then run this command' : ''}?</div>
+                  {approval.args?.then && <code>{approval.args.then}</code>}
+                </>
+              ) : approval.name === 'run_command' ? (
+                <>
+                  <div className='q'>Run this command in <span className='mono'>{session.cwd?.replace(/^\/Users\/[^/]+/, '~')}</span>?</div>
+                  <code>{approval.args?.command}</code>
+                </>
+              ) : (
+                <>
+                  <div className='q'>Allow <span className='mono'>{approval.name.replace(/^mcp__/, '').replace(/_/g, ' ')}</span>?</div>
+                  <code>{JSON.stringify(approval.args || {}).slice(0, 400)}</code>
+                </>
+              )}
+              {approval.reason && <div className='approval-reason'>Auto mode paused this one: {approval.reason}.</div>}
               <div className='row'>
-                <button className='small-btn primary' onClick={() => onApproval(approval.id, true)}>Run it</button>
+                <button className='small-btn primary' onClick={() => onApproval(approval.id, true)}>{approval.name === 'run_command' || approval.args?.then ? 'Run it' : 'Allow'}</button>
                 <button className='small-btn danger' onClick={() => onApproval(approval.id, false)}>Deny</button>
               </div>
             </div>
@@ -1349,7 +1680,30 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
           <button className='skill-suggest-x' onClick={onDismissSuggestion} title='Not now'>✕</button>
         </div>
       )}
+      <PrRow cwd={session.cwd} sessionId={session.id} />
       <div className='composer'>
+        {/* ⚠️ THE CALL SAYS WHERE THE AUDIO GOES. While a voice session is up the
+            microphone is streaming to OpenAI at their per-minute rate; the strip
+            says so with the running minutes, beside the captions — so nobody
+            forgets a call is open. (Tony: "make it optional.") */}
+        {voice && voice.state !== 'off' && (
+          <div className={'voice-strip is-' + voice.state} role='status' aria-live='polite'>
+            <div className='voice-head'>
+              <span className='voice-dot' aria-hidden />
+              <span className='voice-state'>
+                {voice.state === 'connecting' ? 'Connecting…'
+                  : voice.state === 'working' ? 'Working on it…'
+                    : voice.state === 'closing' ? 'Ending…'
+                      : 'Listening'}
+              </span>
+              <span className='voice-meter' title='Audio goes to OpenAI while the call is open'>
+                OpenAI · {voice.seconds != null ? `${Math.max(1, Math.round(voice.seconds / 60))} min` : '—'}
+              </span>
+              <button className='small-btn' onClick={onToggleVoice}>End</button>
+            </div>
+            <VoiceCaptions rows={voice.rows} />
+          </div>
+        )}
         <TodoChecklist todos={todos} />
         {designAsk !== null && (
           <div className='design-ask'>
@@ -1378,11 +1732,17 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
           </div>
         )}
         {queued.length > 0 && (
-          <div className='queued-strip' title='Sends as one follow-up when the agent finishes this turn'>
+          <div className='queued-strip' title='These send as one follow-up when the agent finishes — or press Steer to interrupt it and send them now'>
             <span className='queued-label'>↳ Queued</span>
             {queued.map((q, i) => (
               <span key={i} className='queued-chip'>
                 <span className='queued-text'>{q.text || `${q.attachments?.length || 0} attachment(s)`}</span>
+                {/* ⚠️ STEER = SEND NOW, NOT WAIT. A queued message only reaches the
+                    agent after it finishes the turn — but sometimes you can see it
+                    going the wrong way and want to redirect it now. Steer stops the
+                    turn, which drains the queue immediately, so your message becomes
+                    the next thing it acts on. (Tony asked for this next to the chip.) */}
+                <button className='queued-steer' onClick={() => onStop?.()} title='Steer — stop the agent now and send your queued message(s)'>steer</button>
                 <button className='queued-x' onClick={() => setQueued(list => list.filter((_, j) => j !== i))} title='Remove'>✕</button>
               </span>
             ))}
@@ -1428,8 +1788,16 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
               ))}
             </div>
           )}
-          {atMatch && fileMatches.length > 0 && (
+          {atMatch && (fileMatches.length > 0 || agentMatches.length > 0) && (
             <div className='slash-menu'>
+              {agentMatches.length > 0 && <div className='slash-group'>In this room — only they will act</div>}
+              {agentMatches.map(a => (
+                <button key={a.id} className='slash-item is-skill' onMouseDown={e => { e.preventDefault(); applyAgent(a) }}>
+                  <span className='slash-cmd'>@{a.slug}</span>
+                  <span className='slash-desc'>{a.emoji ? a.emoji + ' ' : ''}{a.name}</span>
+                </button>
+              ))}
+              {agentMatches.length > 0 && fileMatches.length > 0 && <div className='slash-group'>Files</div>}
               {fileMatches.map(f => (
                 <button key={f} className='slash-item' onMouseDown={e => { e.preventDefault(); applyFile(f) }}>
                   <span className='slash-cmd' style={{ minWidth: 0 }}>@</span>
@@ -1464,64 +1832,32 @@ export default function Chat ({ session, live, todos = [], stats, approval, ques
                 ref={fileInputRef} type='file' multiple hidden
                 onChange={e => { if (e.target.files.length) addFiles(e.target.files); e.target.value = '' }}
               />
-              
-              {/* The microphone is on whichever Mac runs the server, so a client
-                  pointed at someone else's Radiant must not offer to open it. */}
-              {!onAnotherMac && (
-                <button
-                  className={'attach-btn is-dictate' + (dictating ? ' is-listening' : '')}
-                  onClick={toggleDictation}
-                  title={dictating ? 'Stop dictating' : 'Dictate'}
-                  aria-pressed={dictating}
-                  data-tip={dictating ? 'Stop dictating' : `Dictate — transcribed on this ${deviceNoun(platform)}`}
-                ><Icon.mic size={15} />{dictating ? 'Listening' : 'Dictate'}</button>)}
-              <button className='attach-btn' onClick={() => fileInputRef.current?.click()} title='Attach files or images' data-tip='Attach files or images'><Icon.plus size={17} /></button>
-              <button className={'attach-btn' + (designBusy ? ' is-capturing' : '')} onClick={startDesign} disabled={designBusy} title='Design Mode' data-tip={'Design Mode — open a web page and click\nan element to capture its HTML, CSS &\na screenshot as context'}><Icon.target size={16} /></button>
-              {activeSkillIds.length > 0 && activeSkillIds.map(id => {
-                const sk = skills.find(x => x.id === id)
-                return (
-                  <span key={id} className='chat-skill' title={sk?.description || 'Skill active in this chat'}>
-                    {sk?.name || 'skill'}
-                    <button className='chat-skill-x' onClick={() => onRemoveSkill?.(id)} title='Remove from this chat'>×</button>
-                  </span>
-                )
-              })}
-              <RecipeMenu recipes={recipes} onUse={text => { setDraft(text); setTimeout(() => textareaRef.current?.focus(), 0) }} />
-              <ModelPicker session={session} models={models} onPick={onPickModel} onRefresh={onRefreshModels}
-                  effort={session.effort}
-                  onSetEffort={onSetEffort}
-                />
-              <button
-                className={'pill-toggle' + (toolsOn ? ' on' : '')}
-                onClick={onToggleTools}
-                data-tip={'Agent tools: read/write files and run\ncommands in the workspace folder.\nClick to turn ' + (toolsOn ? 'off' : 'on') + '.'}
-              >
-                <Icon.wrench size={13} />
-                tools {toolsOn ? 'on' : 'off'}
-              </button>
-              <button
-                className={'pill-toggle' + (session.computerControl ? ' on' : '')}
-                onClick={onToggleComputer}
-                data-tip={'Computer control: the model drives the browser\nand desktop of ' + (onAnotherMac ? serverHost : `this ${deviceNoun(platform)}`) + '.\nNeeds a vision model + the desktop permissions\nin Settings \u2192 Automation.\nClick to turn ' + (session.computerControl ? 'off' : 'on')}
-              >
-                <Icon.monitor size={13} /> computer {session.computerControl ? 'on' : 'off'}
-                  {onAnotherMac && session.computerControl && <span className='pill-where'> · {serverHost}</span>}
-              </button>
-              <button
-                className={'pill-toggle' + (session.planMode ? ' on' : '')}
-                onClick={onTogglePlan}
-                data-tip={'Plan mode: the agent researches and proposes a\nplan for your approval before changing anything.\nClick to turn ' + (session.planMode ? 'off' : 'on') + '.'}
-              >
-                <Icon.clipboard size={13} /> plan {session.planMode ? 'on' : 'off'}
-              </button>
-                
-              <button
-                className={'pill-toggle' + (approvalMode === 'off' ? ' warn' : approvalMode === 'auto' ? ' on' : '')}
-                onClick={onCycleApproval}
-                data-tip={'Permissions — what the agent may do without asking:\n• Ask each: confirm every command (safest)\n• Auto: run low-risk commands, ask for risky ones\n• Allow all: never ask (fastest, least safe)\nClick to cycle.'}
-              >
-                {approvalMode === 'off' ? <><Icon.unlock size={13} /> allow all</> : approvalMode === 'auto' ? <><Icon.zap size={13} /> auto approve</> : <><Icon.hand size={13} /> ask each</>}
-              </button>
+              {/* ⚠️ THE BAR IS ITS OWN COMPONENT NOW (ComposerBar.jsx) — a "+" menu for
+                  the occasional things and labeled chips for model, thinking and
+                  permissions. The microphone is on whichever Mac runs the server, so
+                  a client pointed at someone else's Radiant must not offer to open it. */}
+              <ComposerBar
+                session={session}
+                skillMenu={<SkillMenu skills={skills} activeIds={activeSkillIds} onPick={c => applySlash({ kind: 'skill', cmd: c.cmd })} />}
+                modelPicker={<ModelPicker session={session} models={models} onPick={onPickModel} onRefresh={onRefreshModels} effort={session.effort} onSetEffort={onSetEffort} />}
+                skillChips={activeSkillIds.length > 0 ? activeSkillIds.map(id => {
+                  const sk = skills.find(x => x.id === id)
+                  return (
+                    <span key={id} className='chat-skill' title={sk?.description || 'Skill active in this chat'}>
+                      {sk?.name || 'skill'}
+                      <button className='chat-skill-x' onClick={() => onRemoveSkill?.(id)} title='Remove from this chat'>×</button>
+                    </span>
+                  )
+                }) : null}
+                effort={session.effort} onSetEffort={onSetEffort}
+                toolsOn={toolsOn} onToggleTools={onToggleTools} onToggleComputer={onToggleComputer} onTogglePlan={onTogglePlan}
+                showThinking={showThinking} onToggleThinking={onToggleThinking}
+                approvalMode={approvalMode} onCycleApproval={onCycleApproval}
+                onAttach={() => fileInputRef.current?.click()} onDesign={startDesign} designBusy={designBusy}
+                canDictate={!onAnotherMac} dictating={dictating} onToggleDictation={toggleDictation}
+                voice={voice && !onAnotherMac ? voice : null} onToggleVoice={onToggleVoice}
+                onAnotherMac={onAnotherMac} serverHost={serverHost} machineNoun={deviceNoun(platform)}
+              />
             </div>
             <div className='composer-actions'>
               {usage && (usage.input || usage.output) ? (

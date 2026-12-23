@@ -1,69 +1,26 @@
 # Radiant — read this first, every turn
 
-## ⚠️ THE iPHONE APP — v1.0, and the project file is at build 6
-
-⚠️ **CHECK THE ACTUAL STATUS BEFORE YOU TRUST THIS HEADING.** It went stale
-again: it said "build 4 (resubmitted 2026-09-03)" while `CURRENT_PROJECT_VERSION`
-in `apps/ios/ios/App/App.xcodeproj/project.pbxproj` had moved to 6, with "iOS
-build 5" (`07bc4b2`) and "iOS build 6" (`b92628c`) committed in between. Which of
-those builds Apple actually holds, and what state it is in, is **not recorded
-here and cannot be** — read it from App Store Connect. It was also wrong for
-nine days before that. This file said "with Apple, build 2" while App Store Connect had it
-REJECTED since 2026-08-25 under 2.1 Information Needed — Tony had answered the
-same evening, but a rejected version does not re-enter the queue by replying, it
-has to be RESUBMITTED, and nobody knew because nobody looked. A whole day of iOS
-work was done on 2026-09-03 premised on a build that was not in review at all.
-
-    https://appstoreconnect.apple.com/apps/6804891721/distribution/reviewsubmissions
-
-Reading that page costs one navigation. Do it before repeating anything below.
-
-Build 4 was archived from `~/Library/Developer/Xcode/Archives/2026-09-03/` and
-carries the Gemma 4 fix plus the fetched catalogue. Apple has this binary; the
-App Store is the one place Radiant ships where a push to `master` does NOT reach
-the user.
-
-**Build 2 carried a known defect, which is why build 4 exists.** Its catalogue points Gemma 4 E4B and E2B
-at `mlx-community/gemma-4-E*B-it-qat-mobile`, whose weights are packed 4-bit
-while their config.json declares no quantization. MLX builds a dense model, the
-tensor shapes disagree, and the user gets `mismatched parameters` — but only
-after downloading 3.5 GB. Fixed on `master` in `e3595d1` (both entries now use
-`LLMRegistry.gemma4_e{4,2}b_it_4bit`); the fix is NOT in the build under review.
-A reviewer who taps Google's newest model hits it.
-
-**To iterate on what Apple has:** a submitted binary cannot be edited. Raise
-`CURRENT_PROJECT_VERSION` (read it from the project file rather than from this
-sentence, which has been wrong twice — the next upload must be higher than
-whatever is there, App Store Connect rejects a repeat), archive, upload, then in
-App Store Connect
-attach the new build to the submission. While the state is *Waiting for Review*
-or *In Review*, use **Remove this version from review** first, swap the build,
-and submit again — that keeps the same version 1.0 listing. Once it is
-*Pending Developer Release* or on sale, the new build becomes an update instead.
-Only Tony can drive App Store Connect; prepare the archive, never assume the
-upload happened.
-
-**The catalogue is now published, not only compiled in.** `apps/ios/catalog.json`
-is fetched at launch and applied over the built-in Swift array, so a broken row —
-including the Gemma 4 one above — can be corrected in minutes instead of a review
-cycle. It is GENERATED from that array (`npm run catalog:export`), so the two
-cannot drift, and every failure falls back to what shipped.
-
-⚠️ **That also means a bad publish reaches every phone at once.** `npm run
-catalog:publish` runs the export, then `scripts/catalog-check.py`, which probes
-every repo and refuses on undeclared quantization, a size more than 10% off the
-real blob total, or a 404. Do not copy catalog.json to the website by hand.
-
-**Before any future submission, run `npm run catalog:check`.** It now fails
-any repo under ~1.2 bytes per parameter that declares no quantization — the
-exact defect above, which shipped because the old check only asked whether MLX
-implemented the architecture.
-
-
 Radiant is Tony's own coding harness: an Electron app wrapping a local node
 server (`server/index.js`, port 5834) and a React UI (`src/`). It is a public,
 MIT-licensed repo, signed and notarized, and it auto-updates from GitHub
 Releases. Work on `master`.
+
+## Where things are — read the one that matches your work
+
+- **iPhone / iPad app** (`apps/ios`, Swift, TestFlight, App Store, the model
+  catalogue): **read `apps/ios/AGENTS.md` first.** It holds the engine fork,
+  the build flags, why `npx cap sync ios` breaks the build, the iOS 27 launch
+  crash, the download-math test, and the App Store status.
+  Standing rule: every iOS build goes to every device
+  (`scripts/ios-install-all.sh`).
+- **Mac app** (`server/`, `src/`, Electron): this file.
+- **Ratings and the bar for each area:** `ratings.md` (Gold Standards).
+
+⚠️ **KEEP THIS FILE UNDER 12,000 CHARACTERS.** Radiant loads a project's
+rules file into every chat and stops at 12,000 characters
+(`RULES_CAP` in `server/config.js`). At 20,526 this file lost its whole
+second half — every iPhone warning — whenever Radiant worked on itself. Add a
+topic file and a line here instead of growing this one.
 
 ## Written is not shipped
 
@@ -81,6 +38,13 @@ Releases. Work on `master`.
 3. **Linear** — team **The Templeton Group** (TG), project **Radiant**. Ship
    something → its issue goes to Done, or create one already Done. Spot a
    problem you are not fixing → file it.
+4. **The public face, for features** — `README.md` (Features, and the iPhone
+   section) and the feature cards on the website's Radiant page
+   (`showcase/radiant/index.html`, see below). Standing rule from Tony
+   (2026-09-27): *"keep them updated on changes."* Both had gone forty releases
+   without a word. A bug fix or polish skips this with a `Docs: n/a — <reason>`
+   commit trailer. iPhone features go public when they reach the App Store, not
+   TestFlight — the page says App Store.
 
 **This is automatic, not a question to ask.** Tony has standing authorization:
 run the `ship-sync` agent at the end of any turn that changed behavior.
@@ -91,7 +55,22 @@ Run the objective half and fix whatever it flags:
 node scripts/ship-check.mjs
 ```
 
-It verifies committed / pushed / Read-me-kept-current / tagged. Or hand the
+It verifies committed / pushed / Read-me-kept-current / README-and-website
+(`docs`) / tagged — and, last,
+**judged**: `scripts/ship-judge.mjs` has Jev (a decision model, see
+`server/decide.js`) read the commit message and any new Read me entries and
+answer whether they say *why* and whether they are written for a person using
+the app. On its first run it failed two entries that talked about prompt
+caches and tool schemas to users. Below 50% fails the check; unreachable, it
+passes and says so. Rewrite in plain words, commit again. Since 2026-09-19 it
+also reads the DIFF, per source file: a likely bug or a security hole at
+≥ 70% fails; "users would notice, message is silent" and "logic with no test"
+print as ⚠ warnings for a person to weigh.
+
+New GitHub issues are sorted the moment they land (`scripts/triage.mjs`, run by
+`.github/workflows/triage.yml`): app, kind, severity, possible duplicate — as
+labels, with the probability, and nothing under 60% (90% for duplicate) is
+applied. `node scripts/triage.mjs --closed --dry-run` shows what it would say. Or hand the
 whole job to the **`ship-sync`** agent (runs on Haiku, cheap) — it loops until
 all three are actually verified rather than merely attempted.
 
@@ -131,6 +110,11 @@ Then in `~/Projects/templeton-group-dev-website`: set
 fetch cannot show a stale number. Push to `main` (auto-deploys in ~10s) and
 verify the live URL.
 
+Then prune: `scripts/prune-releases.sh`. It deletes every local artifact
+except the version just shipped (GitHub Releases is the copy that matters)
+and all but the two newest iOS archives. `release/` reached 70 GB — 1,025
+files — before anyone looked.
+
 ⚠️ The DMG is gitignored — 124 MB, past GitHub's file limit — so it never
 travels through git. The page links to
 `releases/latest/download/radiant.dmg`, which is why that stable-named asset
@@ -138,6 +122,25 @@ has to be uploaded on every release. Skipping it is how the site once
 advertised 0.6.74 while 0.6.100 was current.
 
 ## Sharp edges
+
+- **Model calls go through `server/net.js` (`modelFetch`), never bare `fetch`.**
+  Node's fetch is undici with 300 s headers/body timeouts; a local 27B can be
+  silent longer than that while it loads and reads a prompt, and the round
+  died with `TypeError: terminated`. `scripts/test-slow-model.mjs` refuses a
+  bare fetch on a provider round. Cancellation is the turn's AbortSignal.
+- **An empty round is nudged once, then halted with a reason** (providers.js,
+  `emptyRounds`); `finish_reason: length` is announced; `<tool_call>` written
+  as text is parsed. `scripts/test-empty-turn-live.mjs` drives all four shapes
+  through the real server against a scripted provider.
+
+- **Voice conversations are opt-in and the key is server-side.** `src/voice.js`
+  (WebRTC to GPT-Live from the renderer) and `server/voice.js` (creates the
+  session with an OpenAI *API key* — a ChatGPT sign-in cannot; `voiceKey()`
+  takes any key on the OpenAI roster). Client delegation only: the thinking is
+  always Radiant's own turn. Nothing runs unless `settings.voice.enabled`.
+  `scripts/test-voice.mjs` covers everything short of a microphone; the
+  in-app Browser pane blocks the mic, so an end-to-end check needs the
+  packaged app.
 
 - **Two icons, not one.** `build/icon.png` + `build/icon.icns` is the Mac Dock
   icon and copies AiOS's geometry (body 0.896 of canvas, swirl 0.678, measured
@@ -156,105 +159,6 @@ advertised 0.6.74 while 0.6.100 was current.
 - The updater stages a download in `~/Library/Caches/radiant-updater/pending`
   and installs it on quit. It must always hold the newest release or the user
   gets walked up one version at a time.
-
-## The iPhone app
-
-`apps/ios` is a real Capacitor shell around a **separate** UI in `src/mobile`.
-It shares no styling with the desktop build: `App.jsx` lazy-imports
-`mobile/Phone.jsx` only when `window.Capacitor.isNativePlatform()` is true, so
-`mobile.css` and the whole tree stay out of the Mac bundle's entry chunk. Keep
-it that way — check `vite build` still emits a separate `Phone-*.js` chunk.
-
-**Building it takes two non-obvious flags.** Plain `xcodebuild` fails twice:
-
-```bash
-cd apps/ios && xcodebuild -project ios/App/App.xcodeproj -scheme App \
-  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
-  -configuration Debug CODE_SIGNING_ALLOWED=NO \
-  -skipPackagePluginValidation -skipMacroValidation build
-```
-
-- Without `-skipPackagePluginValidation`, it dies on "Validate plug-in CudaBuild
-  in package mlx-swift" — an unapproved build-tool plugin, normally a GUI trust
-  prompt.
-- Do **not** pass `-sdk iphonesimulator`. It forces the host toolchain to that
-  SDK and MLX's macro target then cannot resolve SwiftSyntax.
-
-**A Debug build's code is not in `App.app/App`.** That is a 40 KB launcher stub;
-the real binary is `App.app/App.debug.dylib` (~79 MB). Verify a Swift change
-landed by checking the dylib, not the stub:
-
-```bash
-strings -a "$APP/App.debug.dylib" | grep -c downloadProgress
-```
-
-### Before you touch the download path
-
-```bash
-./scripts/test-download-math.sh
-```
-
-Download progress broke FOUR times in production — flatlining at 2%, starting at
-100%, showing no number at all, and reporting a stopped download as a finished
-model. Every one was pure arithmetic or a folder name. None of it needed MLX, a
-simulator, or a phone. But it lived inside a plugin that cannot even initialise
-in the Simulator, so the only way to run it was to install a build on Tony's
-phone and ask him to watch — which is how he ended up being the test harness for
-two lines of division.
-
-That logic now lives in `apps/ios/…/plugins/DownloadMath.swift`, which is pure:
-values in, values out, no filesystem, no network, no UIKit. `LocalModels.swift`
-calls it and holds no copy. Each shipped bug has a named case in
-`scripts/test-download-math.swift`.
-
-Run it before and after any change to downloading, and add a case the moment
-something breaks again — before fixing it. If a change to the download path
-cannot be expressed as a failing case there, that is a signal the logic is in the
-wrong place, not that the test is unnecessary.
-
-**MLX cannot run in the iOS Simulator — the app aborts.** Anything that touches
-the model engine (download, generate) dies in `mlx::core::metal::Device::Device()`
-with SIGABRT the moment it initialises Metal; the simulator has no GPU MLX will
-accept. The app then vanishes and the simulator falls back to whatever was
-behind it, which looks like a UI bug and is not one. Read the real reason in
-`~/Library/Logs/DiagnosticReports/App-*.ips`.
-
-So the simulator is good for **layout, navigation, first run and accessibility
-only**. Any claim about downloading or generating has to be made on a physical
-iPhone — build with `-destination 'id=<udid>'`, `DEVELOPMENT_TEAM=5VY66S6G3M`,
-`-allowProvisioningUpdates`, then `xcrun devicectl device install app`. Do not
-write "verified in the Simulator" about a model actually running.
-
-**Previewing the phone UI without a device.** The native gate means a browser
-shows the desktop app. Serve `dist/` with a script that defines
-`window.Capacitor` — `isNativePlatform`, `getPlatform`, `nativePromise`,
-`addListener` — before the bundle loads, and the phone UI renders at 375×812.
-Match the real contracts or you will chase ghosts: sizes are **`sizeGB`** (not
-bytes), disk comes from `Device.getInfo().realDiskTotal/realDiskFree`, and the
-download events are **`downloadStarted` / `downloadProgress` / `downloadDone` /
-`downloadFailed`**. Note a hidden browser pane suspends rAF and clamps
-`setTimeout` to ~1s, so screen-push animations never settle and stubbed
-progress loops crawl — neither is an app bug.
-
-- **Type on the phone: two rules that have each cost a whole review cycle.**
-  1. `-apple-system` and `ui-monospace` are system-font **keywords**. Declare
-     them literally — the stack lives on `.is-native body` and everything else
-     inherits it. Never put one behind a custom property; `grep -r -- '--rx-font'
-     src/mobile` must come back with only the comment that says so.
-  2. **`-apple-system-body` is 17px in the app and 16px in mobile Safari** on the
-     same simulator — Safari steps web system text down one notch. So the
-     `--rx-dt` Dynamic Type probe divides by **17**, and any measurement taken in
-     the browser preview above will be one notch small and wrong for the build.
-     Body-scale roles use the `font: -apple-system-*` shorthands directly (they
-     resolve to UIKit's real 17/17/15/13/12/11 here, which is free Dynamic Type);
-     large title, title 2, title 3 and the mono readouts are typed out and scaled
-     by `--rx-dt`.
-
-- **Every control in `src/mobile` is a `div`**, so `usePress` carries the
-  semantics: `role`, `tabIndex`, `aria-label`, and Enter/Space. Use it for
-  anything tappable and pass `label` for an icon-only control. Do not
-  reintroduce `outline: none` on `:focus-visible` — it never matches a tap, and
-  a phone can have a keyboard, Full Keyboard Access or Switch Control.
 
 ## Rating work — the star system
 

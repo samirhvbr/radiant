@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import Terminal from './Terminal.jsx'
+import Preview from './Preview.jsx'
+import ChangesPanel from './ChangesPanel.jsx'
+import GlideSelect from './GlideSelect.jsx'
 import { Icon } from './Icons.jsx'
 
 const MIN_W = 300
@@ -44,7 +47,38 @@ function ActivityItem ({ item }) {
   )
 }
 
-export default function RightPanel ({ tab, onTab, activity, cwd, mode, onClose }) {
+// ⚠️ WHO IS WAITING ON YOU, in one place. With three chats running, the only
+// sign that one had stopped to ask something was a notification you may
+// have dismissed. OpenHarness has one key for "the agents waiting on me";
+// Tony asked for it as a tab beside Activity and Terminal. Each row is a
+// chat that needs you — an approval, a question, or a turn that finished
+// while you were looking at another chat — and clicking it takes you there.
+// ⇧⌘I opens the first one.
+function ForYou ({ waiting, onOpen }) {
+  if (!waiting.length) return <div className='activity-empty'>Nothing is waiting on you. A chat that stops to ask, or finishes while you are elsewhere, will be listed here.</div>
+  const label = { approval: 'Approve', question: 'Answer', finished: 'Finished' }
+  return (
+    <div className='foryou'>
+      {waiting.map(w => (
+        <button key={w.sessionId + w.kind} className={'foryou-row is-' + w.kind} onClick={() => onOpen(w.sessionId)}>
+          <span className='foryou-kind'>{label[w.kind] || w.kind}</span>
+          <span className='foryou-title'>{w.title || 'Untitled chat'}</span>
+          {w.text && <span className='foryou-text'>{w.text}</span>}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+const SECTIONS = [
+  { id: 'activity', label: 'Activity' },
+  { id: 'changes', label: 'Changes' },
+  { id: 'terminal', label: 'Terminal' },
+  { id: 'preview', label: 'Preview' },
+  { id: 'foryou', label: 'For you', hint: '⇧⌘I' }
+]
+
+export default function RightPanel ({ tab, onTab, activity, cwd, mode, onClose, session, waiting = [], onOpenSession }) {
   const [width, setWidth] = useState(() => {
     const saved = Number(localStorage.getItem('radiant.rightWidth'))
     return saved >= MIN_W && saved <= MAX_W ? saved : 400
@@ -79,9 +113,19 @@ export default function RightPanel ({ tab, onTab, activity, cwd, mode, onClose }
   return (
     <aside className='right-panel' style={{ width }}>
       <div className='right-resize' onMouseDown={startDrag} title='Drag to resize' />
+      {/* ⚠️ ONE MENU, NOT A ROW OF TABS. Four tabs across a 300px panel read
+          as clutter — Tony: "dont like all the tabs. make it a menu." Then:
+          "use this for the sidebar menu" — reactbits' Glide Select, so the
+          highlight glides between rows and the menu pops from its trigger.
+          The For you count rides on the row, and on the trigger while you
+          are in another section. */}
       <div className='right-tabs'>
-        <button className={'right-tab' + (tab === 'activity' ? ' active' : '')} onClick={() => onTab('activity')}>Activity</button>
-        <button className={'right-tab' + (tab === 'terminal' ? ' active' : '')} onClick={() => onTab('terminal')}>Terminal</button>
+        <GlideSelect
+          ariaLabel='Panel section'
+          value={SECTIONS.some(x => x.id === tab) ? tab : 'activity'}
+          onChange={onTab}
+          options={SECTIONS.map(x => ({ value: x.id, label: x.label, tag: x.hint, badge: x.id === 'foryou' ? waiting.length : 0 }))}
+        />
         <div style={{ flex: 1 }} />
         <button className='icon-btn' onClick={onClose} title='Close panel'><Icon.close /></button>
       </div>
@@ -99,7 +143,10 @@ export default function RightPanel ({ tab, onTab, activity, cwd, mode, onClose }
             {[...activity].reverse().map(item => <ActivityItem key={item.id + item.at} item={item} />)}
           </div>
         )}
+        {tab === 'changes' && <ChangesPanel session={session} />}
         {tab === 'terminal' && <Terminal cwd={cwd} mode={mode} />}
+        {tab === 'preview' && <Preview session={session} visible />}
+        {tab === 'foryou' && <ForYou waiting={waiting} onOpen={onOpenSession} />}
       </div>
     </aside>
   )
